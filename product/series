@@ -6,3 +6,4 @@
 06-awifi-offline-charger.patch
 07-awifi-charger-saw-feedback.patch
 08-awifi-panel-pwm2.patch
+09-awifi-poweroff-haptic.patch

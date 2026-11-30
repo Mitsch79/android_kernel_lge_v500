@@ -1,0 +1,148 @@
+diff --git a/drivers/input/misc/pm8xxx-vibrator.c b/drivers/input/misc/pm8xxx-vibrator.c
+index ea8fdbe..0e163b1 100644
+--- a/drivers/input/misc/pm8xxx-vibrator.c
++++ b/drivers/input/misc/pm8xxx-vibrator.c
+@@ -2,6 +2,7 @@
+ /* Copyright (c) 2010-2011, Code Aurora Forum. All rights reserved.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/input.h>
+ #include <linux/kernel.h>
+@@ -9,14 +10,17 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ 
+ #define VIB_MAX_LEVEL_mV	(3100)
+ #define VIB_MIN_LEVEL_mV	(1200)
+ #define VIB_PER_STEP_mV		(100)
+ 
+ #define MAX_FF_SPEED		0xff
++#define V500_POWEROFF_PULSE_MS	120
+ 
+ struct pm8xxx_regs {
+ 	unsigned int enable_addr;
+@@ -52,6 +56,10 @@ static struct pm8xxx_regs pm8916_regs = {
+  * @regs: registers' info
+  * @speed: speed of vibration set from userland
+  * @max_mv: maximum board drive voltage in millivolts
++ * @reboot_notifier: records the kernel shutdown action on V500
++ * @effect_lock: serializes effect submission with shutdown
++ * @powering_off: kernel selected power-off
++ * @effects_blocked: no new force-feedback work may be queued
+  */
+ struct pm8xxx_vib {
+ 	struct input_dev *vib_input_dev;
+@@ -60,6 +68,10 @@ struct pm8xxx_vib {
+ 	const struct pm8xxx_regs *regs;
+ 	int speed;
+ 	unsigned int max_mv;
++	struct notifier_block reboot_notifier;
++	spinlock_t effect_lock;
++	bool powering_off;
++	bool effects_blocked;
+ };
+ 
+ /**
+@@ -139,16 +151,61 @@ static int pm8xxx_vib_play_effect(struct input_dev *dev, void *data,
+ 	struct pm8xxx_vib *vib = input_get_drvdata(dev);
+ 
+ 	unsigned int speed = effect->u.rumble.strong_magnitude >> 8;
++	unsigned long flags;
+ 
+ 	if (!speed)
+ 		speed = effect->u.rumble.weak_magnitude >> 9;
+-	WRITE_ONCE(vib->speed, speed);
+-
+-	schedule_work(&vib->work);
++	spin_lock_irqsave(&vib->effect_lock, flags);
++	if (!vib->effects_blocked) {
++		WRITE_ONCE(vib->speed, speed);
++		schedule_work(&vib->work);
++	}
++	spin_unlock_irqrestore(&vib->effect_lock, flags);
+ 
+ 	return 0;
+ }
+ 
++static int pm8xxx_vib_reboot_notify(struct notifier_block *nb,
++				   unsigned long action, void *unused)
++{
++	struct pm8xxx_vib *vib = container_of(nb, struct pm8xxx_vib,
++					       reboot_notifier);
++
++	vib->powering_off = action == SYS_POWER_OFF;
++	return NOTIFY_DONE;
++}
++
++static void pm8xxx_vib_shutdown(struct platform_device *pdev)
++{
++	struct pm8xxx_vib *vib = platform_get_drvdata(pdev);
++	unsigned long flags;
++	int ret;
++
++	if (!vib->powering_off)
++		return;
++
++	/* Finish before the parent PMIC goes away, without racing input close. */
++	mutex_lock(&vib->vib_input_dev->mutex);
++	spin_lock_irqsave(&vib->effect_lock, flags);
++	vib->effects_blocked = true;
++	spin_unlock_irqrestore(&vib->effect_lock, flags);
++	cancel_work_sync(&vib->work);
++
++	ret = pm8xxx_vib_set(vib, vib->max_mv / VIB_PER_STEP_mV);
++	if (ret)
++		dev_warn(&pdev->dev, "power-off pulse start failed: %d\n", ret);
++	else {
++		dev_info(&pdev->dev, "V500 power-off pulse: %u ms\n",
++			 V500_POWEROFF_PULSE_MS);
++		msleep(V500_POWEROFF_PULSE_MS);
++	}
++
++	ret = pm8xxx_vib_set(vib, 0);
++	if (ret)
++		dev_warn(&pdev->dev, "power-off pulse stop failed: %d\n", ret);
++	mutex_unlock(&vib->vib_input_dev->mutex);
++}
++
+ static int pm8xxx_vib_probe(struct platform_device *pdev)
+ {
+ 	struct pm8xxx_vib *vib;
+@@ -171,6 +228,7 @@ static int pm8xxx_vib_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	INIT_WORK(&vib->work, pm8xxx_work_handler);
++	spin_lock_init(&vib->effect_lock);
+ 	vib->vib_input_dev = input_dev;
+ 
+ 	regs = of_device_get_match_data(&pdev->dev);
+@@ -217,6 +275,14 @@ static int pm8xxx_vib_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, vib);
++	if (of_machine_is_compatible("lg,v500") &&
++	    of_device_is_compatible(pdev->dev.of_node, "qcom,pm8921-vib")) {
++		vib->reboot_notifier.notifier_call = pm8xxx_vib_reboot_notify;
++		error = devm_register_reboot_notifier(&pdev->dev,
++						     &vib->reboot_notifier);
++		if (error)
++			dev_warn(&pdev->dev, "power-off pulse unavailable: %d\n", error);
++	}
+ 	return 0;
+ }
+ 
+@@ -240,6 +306,7 @@ MODULE_DEVICE_TABLE(of, pm8xxx_vib_id_table);
+ 
+ static struct platform_driver pm8xxx_vib_driver = {
+ 	.probe		= pm8xxx_vib_probe,
++	.shutdown	= pm8xxx_vib_shutdown,
+ 	.driver		= {
+ 		.name	= "pm8xxx-vib",
+ 		.pm	= &pm8xxx_vib_pm_ops,
