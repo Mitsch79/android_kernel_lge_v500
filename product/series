@@ -1,0 +1,5 @@
+01-apq8064-software-suspend.patch
+02-apq8064-display-and-gpu.patch
+03-awifi-power-and-peripherals.patch
+04-arm-android-bpf.patch
+05-awifi-board-and-config.patch

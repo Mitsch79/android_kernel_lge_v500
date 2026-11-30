@@ -1,0 +1,2404 @@
+diff --git a/Documentation/devicetree/bindings/display/msm/mdp4.yaml b/Documentation/devicetree/bindings/display/msm/mdp4.yaml
+index 58c13f5277b6108629b18e2c6df8da7195a24cad..e461aedc4d201bf9ff184d37abc8f196a606b6e6 100644
+--- a/Documentation/devicetree/bindings/display/msm/mdp4.yaml
++++ b/Documentation/devicetree/bindings/display/msm/mdp4.yaml
+@@ -18,9 +18,10 @@ properties:
+ 
+   clocks:
+     minItems: 6
+-    maxItems: 6
++    maxItems: 7
+ 
+   clock-names:
++    minItems: 6
+     items:
+       - const: core_clk
+       - const: iface_clk
+@@ -28,6 +29,7 @@ properties:
+       - const: lut_clk
+       - const: hdmi_clk
+       - const: tv_clk
++      - const: ebi1
+ 
+   reg:
+     maxItems: 1
+@@ -35,6 +37,10 @@ properties:
+   interrupts:
+     maxItems: 1
+ 
++  resets:
++    maxItems: 1
++    description: Reset for the MDP core.
++
+   iommus:
+     maxItems: 4
+ 
+diff --git a/Documentation/devicetree/bindings/input/qcom,pm8xxx-vib.yaml b/Documentation/devicetree/bindings/input/qcom,pm8xxx-vib.yaml
+index c8832cd0d7da2f9c1a85fdbb86f6ebb33a24e448..5aa7a81e606b98d19dbb4a5b83b879084cdfc6e6 100644
+--- a/Documentation/devicetree/bindings/input/qcom,pm8xxx-vib.yaml
++++ b/Documentation/devicetree/bindings/input/qcom,pm8xxx-vib.yaml
+@@ -19,6 +19,12 @@ properties:
+   reg:
+     maxItems: 1
+ 
++  qcom,drive-max-microvolt:
++    description: Maximum output voltage allowed by the board's motor circuit.
++    minimum: 1200000
++    maximum: 3100000
++    multipleOf: 100000
++
+ required:
+   - compatible
+   - reg
+diff --git a/drivers/gpu/drm/bridge/panel.c b/drivers/gpu/drm/bridge/panel.c
+index cdfcdbecd4c805db234268d347b6f281b58580d7..615e2b8659305add41ec5e82033701d8439f15ed 100644
+--- a/drivers/gpu/drm/bridge/panel.c
++++ b/drivers/gpu/drm/bridge/panel.c
+@@ -246,6 +246,7 @@ struct drm_bridge *drm_panel_bridge_add_typed(struct drm_panel *panel,
+ 
+ 	panel_bridge->connector_type = connector_type;
+ 	panel_bridge->panel = panel;
++	panel_bridge->bridge.pre_enable_prev_first = panel->prepare_prev_first;
+ 
+ 	panel_bridge->bridge.funcs = &panel_bridge_bridge_funcs;
+ #ifdef CONFIG_OF
+diff --git a/drivers/gpu/drm/drm_bridge.c b/drivers/gpu/drm/drm_bridge.c
+index 1545c50fd1c8f696f256fc30de20d9ddc2b3daee..4db19821be9e0671ffabad8cfbcd1900af76917a 100644
+--- a/drivers/gpu/drm/drm_bridge.c
++++ b/drivers/gpu/drm/drm_bridge.c
+@@ -691,6 +691,25 @@ void drm_atomic_bridge_chain_disable(struct drm_bridge *bridge,
+ }
+ EXPORT_SYMBOL(drm_atomic_bridge_chain_disable);
+ 
++static void drm_atomic_bridge_call_post_disable(struct drm_bridge *bridge,
++					       struct drm_atomic_state *old_state)
++{
++	if (bridge->funcs->atomic_post_disable) {
++		struct drm_bridge_state *old_bridge_state;
++
++		old_bridge_state =
++			drm_atomic_get_old_bridge_state(old_state,
++							bridge);
++		if (WARN_ON(!old_bridge_state))
++			return;
++
++		bridge->funcs->atomic_post_disable(bridge,
++						   old_bridge_state);
++	} else if (bridge->funcs->post_disable) {
++		bridge->funcs->post_disable(bridge);
++	}
++}
++
+ /**
+  * drm_atomic_bridge_chain_post_disable - cleans up after disabling all bridges
+  *					  in the encoder chain
+@@ -705,33 +724,85 @@ EXPORT_SYMBOL(drm_atomic_bridge_chain_disable);
+  * Note: the bridge passed should be the one closest to the encoder
+  */
+ void drm_atomic_bridge_chain_post_disable(struct drm_bridge *bridge,
+-					  struct drm_atomic_state *old_state)
++					  struct drm_atomic_state *state)
+ {
+ 	struct drm_encoder *encoder;
++	struct drm_bridge *next, *limit;
+ 
+ 	if (!bridge)
+ 		return;
+ 
+ 	encoder = bridge->encoder;
++
+ 	list_for_each_entry_from(bridge, &encoder->bridge_chain, chain_node) {
+-		if (bridge->funcs->atomic_post_disable) {
+-			struct drm_bridge_state *old_bridge_state;
++		limit = NULL;
++
++		if (!list_is_last(&bridge->chain_node, &encoder->bridge_chain)) {
++			next = list_next_entry(bridge, chain_node);
++
++			if (next->pre_enable_prev_first) {
++				/* next bridge had requested that prev
++				 * was enabled first, so disabled last
++				 */
++				limit = next;
++
++				/* Find the next bridge that has NOT requested
++				 * prev to be enabled first / disabled last
++				 */
++				list_for_each_entry_from(next, &encoder->bridge_chain,
++							 chain_node) {
++					if (!next->pre_enable_prev_first) {
++						next = list_prev_entry(next, chain_node);
++						limit = next;
++						break;
++					}
++
++					if (list_is_last(&next->chain_node,
++							 &encoder->bridge_chain)) {
++						limit = next;
++						break;
++					}
++				}
++
++				/* Call these bridges in reverse order */
++				list_for_each_entry_from_reverse(next, &encoder->bridge_chain,
++								 chain_node) {
++					if (next == bridge)
++						break;
++
++					drm_atomic_bridge_call_post_disable(next,
++									    state);
++				}
++			}
++		}
+ 
+-			old_bridge_state =
+-				drm_atomic_get_old_bridge_state(old_state,
+-								bridge);
+-			if (WARN_ON(!old_bridge_state))
+-				return;
++		drm_atomic_bridge_call_post_disable(bridge, state);
+ 
+-			bridge->funcs->atomic_post_disable(bridge,
+-							   old_bridge_state);
+-		} else if (bridge->funcs->post_disable) {
+-			bridge->funcs->post_disable(bridge);
+-		}
++		if (limit)
++			/* Jump all bridges that we have already post_disabled */
++			bridge = limit;
+ 	}
+ }
+ EXPORT_SYMBOL(drm_atomic_bridge_chain_post_disable);
+ 
++static void drm_atomic_bridge_call_pre_enable(struct drm_bridge *bridge,
++					       struct drm_atomic_state *old_state)
++{
++	if (bridge->funcs->atomic_pre_enable) {
++		struct drm_bridge_state *old_bridge_state;
++
++		old_bridge_state =
++			drm_atomic_get_old_bridge_state(old_state,
++							bridge);
++		if (WARN_ON(!old_bridge_state))
++			return;
++
++		bridge->funcs->atomic_pre_enable(bridge, old_bridge_state);
++	} else if (bridge->funcs->pre_enable) {
++		bridge->funcs->pre_enable(bridge);
++	}
++}
++
+ /**
+  * drm_atomic_bridge_chain_pre_enable - prepares for enabling all bridges in
+  *					the encoder chain
+@@ -746,29 +817,54 @@ EXPORT_SYMBOL(drm_atomic_bridge_chain_post_disable);
+  * Note: the bridge passed should be the one closest to the encoder
+  */
+ void drm_atomic_bridge_chain_pre_enable(struct drm_bridge *bridge,
+-					struct drm_atomic_state *old_state)
++					struct drm_atomic_state *state)
+ {
+ 	struct drm_encoder *encoder;
+-	struct drm_bridge *iter;
++	struct drm_bridge *iter, *next, *limit;
+ 
+ 	if (!bridge)
+ 		return;
+ 
+ 	encoder = bridge->encoder;
++
+ 	list_for_each_entry_reverse(iter, &encoder->bridge_chain, chain_node) {
+-		if (iter->funcs->atomic_pre_enable) {
+-			struct drm_bridge_state *old_bridge_state;
++		if (iter->pre_enable_prev_first) {
++			next = iter;
++			limit = bridge;
++			list_for_each_entry_from_reverse(next,
++							 &encoder->bridge_chain,
++							 chain_node) {
++				if (next == bridge)
++					break;
++
++				if (!next->pre_enable_prev_first) {
++					/* Found first bridge that does NOT
++					 * request prev to be enabled first
++					 */
++					limit = next;
++					break;
++				}
++			}
++
++			list_for_each_entry_from(next, &encoder->bridge_chain, chain_node) {
++				/* Call requested prev bridge pre_enable
++				 * in order.
++				 */
++				if (next == iter)
++					/* At the first bridge to request prev
++					 * bridges called first.
++					 */
++					break;
++
++				drm_atomic_bridge_call_pre_enable(next, state);
++			}
++		}
+ 
+-			old_bridge_state =
+-				drm_atomic_get_old_bridge_state(old_state,
+-								iter);
+-			if (WARN_ON(!old_bridge_state))
+-				return;
++		drm_atomic_bridge_call_pre_enable(iter, state);
+ 
+-			iter->funcs->atomic_pre_enable(iter, old_bridge_state);
+-		} else if (iter->funcs->pre_enable) {
+-			iter->funcs->pre_enable(iter);
+-		}
++		if (iter->pre_enable_prev_first)
++			/* Jump all bridges that we have already pre_enabled */
++			iter = limit;
+ 
+ 		if (iter == bridge)
+ 			break;
+diff --git a/drivers/gpu/drm/msm/adreno/a3xx.xml.h b/drivers/gpu/drm/msm/adreno/a3xx.xml.h
+index 520ae3f375a1edc494cd398932cf15a104fba32a..1e5b22c0c351a1cae84daf5d212a8f2fa1a39fe4 100644
+--- a/drivers/gpu/drm/msm/adreno/a3xx.xml.h
++++ b/drivers/gpu/drm/msm/adreno/a3xx.xml.h
+@@ -2780,6 +2780,9 @@ static inline uint32_t A3XX_TPL1_TP_FS_TEX_OFFSET_BASETABLEPTR(uint32_t val)
+ 
+ #define REG_A3XX_VBIF_OUT_AXI_AOOO				0x0000305f
+ 
++#define REG_A3XX_VBIF_XIN_HALT_CTRL0				0x00003080
++#define REG_A3XX_VBIF_XIN_HALT_CTRL1				0x00003081
++
+ #define REG_A3XX_VBIF_PERF_CNT_EN				0x00003070
+ #define A3XX_VBIF_PERF_CNT_EN_CNT0				0x00000001
+ #define A3XX_VBIF_PERF_CNT_EN_CNT1				0x00000002
+diff --git a/drivers/gpu/drm/msm/adreno/a3xx_gpu.c b/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
+index 2c8b9899625b06bba642010acef5fb0b1be37865..0c6ab7726db01d76e10d5bbf2fdd293d86a435c2 100644
+--- a/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a3xx_gpu.c
+@@ -6,6 +6,8 @@
+  * Copyright (c) 2014 The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/iopoll.h>
++
+ #include "a3xx_gpu.h"
+ 
+ #define A3XX_INT0_MASK \
+@@ -25,6 +27,8 @@
+ 
+ extern bool hang_debug;
+ 
++#define A3XX_VBIF_XIN_HALT_CTRL0_MASK	GENMASK(5, 0)
++
+ static void a3xx_dump(struct msm_gpu *gpu);
+ static bool a3xx_idle(struct msm_gpu *gpu);
+ 
+@@ -109,6 +113,13 @@ static bool a3xx_me_init(struct msm_gpu *gpu)
+ 	return a3xx_idle(gpu);
+ }
+ 
++static void a3xx_soft_reset(struct msm_gpu *gpu)
++{
++	gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 1);
++	gpu_read(gpu, REG_A3XX_RBBM_SW_RESET_CMD);
++	gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 0);
++}
++
+ static int a3xx_hw_init(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -118,6 +129,14 @@ static int a3xx_hw_init(struct msm_gpu *gpu)
+ 
+ 	DBG("%s", gpu->name);
+ 
++	/* The V500 power rails stay on across system sleep. LG resets
++	 * the retained A320 before restoring firmware and ring state.
++	 */
++	if (READ_ONCE(a3xx_gpu->reset_after_sleep)) {
++		a3xx_soft_reset(gpu);
++		WRITE_ONCE(a3xx_gpu->reset_after_sleep, false);
++		dev_info(&gpu->pdev->dev, "A320 reset before system resume initialization\n");
++	}
+ 	if (adreno_is_a305(adreno_gpu)) {
+ 		/* Set up 16 deep read/write request queues: */
+ 		gpu_write(gpu, REG_A3XX_VBIF_IN_RD_LIM_CONF0, 0x10101010);
+@@ -265,6 +284,11 @@ static int a3xx_hw_init(struct msm_gpu *gpu)
+ 	if (ret)
+ 		return ret;
+ 
++	/* After power loss the first submit must restore its context even
++	 * if the same file was the last submitter before suspend.
++	 */
++	if (of_machine_is_compatible("lg,v500") && adreno_is_a320(adreno_gpu))
++		gpu->cur_ctx_seqno = 0;
+ 	/*
+ 	 * Use the default ringbuffer size and block size but disable the RPTR
+ 	 * shadow
+@@ -363,9 +387,7 @@ static void a3xx_recover(struct msm_gpu *gpu)
+ 	if (hang_debug)
+ 		a3xx_dump(gpu);
+ 
+-	gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 1);
+-	gpu_read(gpu, REG_A3XX_RBBM_SW_RESET_CMD);
+-	gpu_write(gpu, REG_A3XX_RBBM_SW_RESET_CMD, 0);
++	a3xx_soft_reset(gpu);
+ 	adreno_recover(gpu);
+ }
+ 
+@@ -477,18 +499,94 @@ static struct msm_gpu_state *a3xx_gpu_state_get(struct msm_gpu *gpu)
+ 	return state;
+ }
+ 
++static int a3xx_vbif_halt(struct msm_gpu *gpu)
++{
++	u32 ack;
++	int ret;
++
++	gpu_write(gpu, REG_A3XX_VBIF_XIN_HALT_CTRL0,
++		  A3XX_VBIF_XIN_HALT_CTRL0_MASK);
++	if (of_machine_is_compatible("lg,v500")) {
++		/* The LG A320 driver allows 100 ms for all six XIN clients.
++		 * Runtime resume waits for this callback when a new job arrives.
++		 */
++		ret = read_poll_timeout(gpu_read, ack,
++			(ack & A3XX_VBIF_XIN_HALT_CTRL0_MASK) ==
++				A3XX_VBIF_XIN_HALT_CTRL0_MASK,
++			50, 100000, false, gpu, REG_A3XX_VBIF_XIN_HALT_CTRL1);
++	} else {
++		ret = spin_until(((ack = gpu_read(gpu, REG_A3XX_VBIF_XIN_HALT_CTRL1)) &
++				  A3XX_VBIF_XIN_HALT_CTRL0_MASK) ==
++				 A3XX_VBIF_XIN_HALT_CTRL0_MASK);
++	}
++	gpu_write(gpu, REG_A3XX_VBIF_XIN_HALT_CTRL0, 0);
++
++	if (ret)
++		return -EBUSY;
++
++	return 0;
++}
++
++bool a320_v500_system_idle(struct msm_gpu *gpu)
++{
++	return adreno_is_a320(to_adreno_gpu(gpu)) && !READ_ONCE(gpu->active_submits) &&
++		a3xx_idle(gpu) && !gpu_read(gpu, REG_A3XX_RBBM_INT_0_STATUS);
++}
++
++static int a3xx_pm_suspend(struct msm_gpu *gpu)
++{
++	int ret;
++
++	if (!a3xx_idle(gpu))
++		return -EBUSY;
++
++	/* The AWIFI KGSL driver drains the GPU for system stop. Its XIN
++	 * HALT handshake is used for fault recovery. On the tablet that
++	 * handshake never acknowledges even with an empty, idle ring.
++	 */
++	if (READ_ONCE(gpu->system_drained) && of_machine_is_compatible("lg,v500") &&
++	    adreno_is_a320(to_adreno_gpu(gpu)) && !READ_ONCE(gpu->active_submits)) {
++		dev_dbg(&gpu->pdev->dev, "system suspend after A320 ring and GPU idle\n");
++		gpu->v500_gfx_idle = true;
++		ret = msm_gpu_pm_suspend(gpu);
++		if (of_property_read_bool(gpu->pdev->dev.of_node, "lge,v500-gfx-suspend-audit"))
++			dev_info(&gpu->pdev->dev,
++				 "V500 A320 sleep ring-idle=1 engine-idle=1 active=%d pm_suspend=%d\n",
++				 READ_ONCE(gpu->active_submits), ret);
++		if (!ret)
++			WRITE_ONCE(to_a3xx_gpu(to_adreno_gpu(gpu))->reset_after_sleep,
++				   true);
++		return ret;
++	}
++	ret = a3xx_vbif_halt(gpu);
++	if (ret)
++		return ret;
++
++	return msm_gpu_pm_suspend(gpu);
++}
++
+ static u32 a3xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ {
+ 	ring->memptrs->rptr = gpu_read(gpu, REG_AXXX_CP_RB_RPTR);
+ 	return ring->memptrs->rptr;
+ }
+ 
++static u64 a3xx_gpu_busy(struct msm_gpu *gpu, unsigned long *out_sample_rate)
++{
++	u64 busy_cycles;
++
++	busy_cycles = gpu_read64(gpu, REG_A3XX_RBBM_PERFCTR_RBBM_1_LO);
++	*out_sample_rate = clk_get_rate(gpu->core_clk);
++
++	return busy_cycles;
++}
++
+ static const struct adreno_gpu_funcs funcs = {
+ 	.base = {
+ 		.get_param = adreno_get_param,
+ 		.set_param = adreno_set_param,
+ 		.hw_init = a3xx_hw_init,
+-		.pm_suspend = msm_gpu_pm_suspend,
++		.pm_suspend = a3xx_pm_suspend,
+ 		.pm_resume = msm_gpu_pm_resume,
+ 		.recover = a3xx_recover,
+ 		.submit = a3xx_submit,
+@@ -502,6 +600,7 @@ static const struct adreno_gpu_funcs funcs = {
+ 		.gpu_state_put = adreno_gpu_state_put,
+ 		.create_address_space = adreno_iommu_create_address_space,
+ 		.get_rptr = a3xx_get_rptr,
++		.gpu_busy = a3xx_gpu_busy,
+ 	},
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a3xx_gpu.h b/drivers/gpu/drm/msm/adreno/a3xx_gpu.h
+index c555fb13e0d7e2517ae9968b1d75cfb37807db26..6e6f7fda88c90476408591f2d1112430dce7cbac 100644
+--- a/drivers/gpu/drm/msm/adreno/a3xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a3xx_gpu.h
+@@ -17,6 +17,7 @@
+ 
+ struct a3xx_gpu {
+ 	struct adreno_gpu base;
++	bool reset_after_sleep;
+ 
+ 	/* if OCMEM is used for GMEM: */
+ 	struct adreno_ocmem ocmem;
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index ed1e0c650bb1a8c147a2c8a60d1039a8790e31c0..73f849b8beda01663b7b5492df4ba5c3fca5957e 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -6,6 +6,10 @@
+  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/suspend.h>
++#include <linux/soc/qcom/v500-footswitch.h>
++#include "msm_gem.h"
++#include "msm_mmu.h"
+ #include "adreno_gpu.h"
+ 
+ bool hang_debug = false;
+@@ -650,7 +654,7 @@ static int adreno_runtime_suspend(struct device *dev)
+ 	return gpu->funcs->pm_suspend(gpu);
+ }
+ 
+-static void suspend_scheduler(struct msm_gpu *gpu)
++static int suspend_scheduler(struct msm_gpu *gpu)
+ {
+ 	int i;
+ 
+@@ -667,8 +671,14 @@ static void suspend_scheduler(struct msm_gpu *gpu)
+ 	 */
+ 	for (i = 0; i < gpu->nr_rings; i++) {
+ 		struct drm_gpu_scheduler *sched = &gpu->rb[i]->sched;
+-		kthread_park(sched->thread);
++		int ret = kthread_park(sched->thread);
++		if (ret) {
++			while (i)
++				kthread_unpark(gpu->rb[--i]->sched.thread);
++			return ret;
++		}
+ 	}
++	return 0;
+ }
+ 
+ static void resume_scheduler(struct msm_gpu *gpu)
+@@ -681,6 +691,125 @@ static void resume_scheduler(struct msm_gpu *gpu)
+ 	}
+ }
+ 
++static bool v500_gfx_enabled(struct device *dev, struct msm_gpu *gpu)
++{
++	return pm_suspend_target_state == PM_SUSPEND_MEM &&
++	       of_machine_is_compatible("lg,v500") &&
++	       of_property_read_bool(dev->of_node, "lge,v500-active-gfx-sleep") &&
++	       adreno_is_a320(to_adreno_gpu(gpu)) && gpu->nr_rings == 1;
++}
++
++static int v500_gfx_wake(struct device *dev, struct msm_gpu *gpu)
++{
++	int ret;
++
++	/* Keep the scheduler and GPU IRQ parked until both walkers, their
++	 * stream routes, the ring, its firmware and context reuse are restored.
++	 */
++	ret = v500_mmcc_footswitch(V500_FOOTSWITCH_GFX3D, true);
++	if (ret)
++		return ret;
++	ret = v500_gpu_iommu_resume();
++	if (ret)
++		return ret;
++	ret = pm_runtime_force_resume(dev);
++	if (ret || pm_runtime_status_suspended(dev))
++		return ret ?: -EIO;
++	mutex_lock(&gpu->lock);
++	gpu->needs_hw_init = true;
++	ret = msm_gpu_hw_init(gpu);
++	mutex_unlock(&gpu->lock);
++	if (ret)
++		return ret;
++	enable_irq(gpu->irq);
++	gpu->v500_gfx_parked = false;
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	dev_info(dev, "V500 GFX3D wake switch=on iommu=2 %s ring-translation=2 hw-init=1 context=%d\n",
++		 of_property_read_bool(dev->of_node, "lge,v500-lg-gfx-contexts") ?
++		 "guard-banks=2" : "routes=64", gpu->cur_ctx_seqno);
++	return 0;
++}
++
++static int v500_gfx_park(struct device *dev, struct msm_gpu *gpu)
++{
++	struct msm_ringbuffer *ring = gpu->rb[0];
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++	del_timer_sync(&gpu->hangcheck_timer);
++	disable_irq(gpu->irq);
++	kthread_flush_worker(gpu->worker);
++	mutex_lock(&gpu->lock);
++	if (READ_ONCE(gpu->active_submits) || !list_empty(&ring->submits) ||
++	    ring->memptrs->fence != ring->fctx->last_fence ||
++	    READ_ONCE(gpu->perfcntr_active) || refcount_read(&gpu->sysprof_active) != 1 ||
++	    !gpu->aspace || !gpu->aspace->mmu || gpu->aspace->mmu->type != MSM_MMU_IOMMU ||
++	    !a320_v500_system_idle(gpu)) {
++		ret = -EBUSY;
++	} else {
++		ret = v500_gpu_iommu_park(dev, ring->iova);
++	}
++	mutex_unlock(&gpu->lock);
++	if (ret == -EUCLEAN) {
++		gpu->v500_gfx_quarantined = true;
++		dev_err(dev, "V500 GFX3D preflight restore failed, GPU isolated with power on\n");
++		return ret;
++	}
++	if (ret)
++		goto release;
++
++	/* a3xx_pm_suspend() checks ring idle and RBBM hardware idle while
++	 * the runtime clocks are active. Only that checked path sets this bit.
++	 */
++	gpu->v500_gfx_idle = false;
++	WRITE_ONCE(gpu->system_drained, true);
++	ret = pm_runtime_force_suspend(dev);
++	WRITE_ONCE(gpu->system_drained, false);
++	if (ret || !gpu->v500_gfx_idle) {
++		if (v500_gpu_iommu_resume()) {
++			gpu->v500_gfx_quarantined = true;
++			return -EUCLEAN;
++		}
++		if (!ret) {
++			ret = pm_runtime_force_resume(dev);
++			if (ret) {
++				gpu->v500_gfx_quarantined = true;
++				return ret;
++			}
++		}
++		ret = -EBUSY;
++		goto release;
++	}
++	gpu->v500_gfx_parked = true;
++	ret = v500_mmcc_footswitch(V500_FOOTSWITCH_GFX3D, false);
++	if (ret == -EAGAIN) {
++		dev_info(dev, "V500 GFX3D switch held by an active MMCC branch\n");
++		return 0;
++	}
++	if (ret) {
++		/* Keep DMA isolated after an ambiguous RPM ack or partial switch. */
++		if (v500_gfx_wake(dev, gpu)) {
++			gpu->v500_gfx_quarantined = true;
++			return -EUCLEAN;
++		}
++		return ret;
++	}
++	dev_info(dev, "V500 GFX3D sleep scheduler=parked active=0 ring-idle=1 engine-idle=1 irq=masked iommu=2 %s ring-translation=2 switch=off\n",
++		 of_property_read_bool(dev->of_node, "lge,v500-lg-gfx-contexts") ?
++		 "guard-banks=2" : "routes=64");
++	return 0;
++release:
++	enable_irq(gpu->irq);
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	dev_info(dev, "V500 GFX3D switch held during preflight: %d\n", ret);
++	return -EAGAIN;
++}
++
++
+ static int adreno_system_suspend(struct device *dev)
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
+@@ -689,7 +818,11 @@ static int adreno_system_suspend(struct device *dev)
+ 	if (!gpu)
+ 		return 0;
+ 
+-	suspend_scheduler(gpu);
++	if (gpu->v500_gfx_quarantined)
++		return -EIO;
++	ret = suspend_scheduler(gpu);
++	if (ret)
++		return ret;
+ 
+ 	remaining = wait_event_timeout(gpu->retire_event,
+ 				       gpu->active_submits == 0,
+@@ -700,9 +833,20 @@ static int adreno_system_suspend(struct device *dev)
+ 		goto out;
+ 	}
+ 
++	if (v500_gfx_enabled(dev, gpu)) {
++		ret = v500_gfx_park(dev, gpu);
++		if (ret != -EAGAIN)
++			goto out;
++	}
++
++	WRITE_ONCE(gpu->system_drained, true);
+ 	ret = pm_runtime_force_suspend(dev);
++	if (of_property_read_bool(dev->of_node, "lge,v500-gfx-suspend-audit"))
++		dev_info(dev, "V500 Adreno sleep scheduler-parked=1 active=%d force_suspend=%d\n",
++			 READ_ONCE(gpu->active_submits), ret);
++	WRITE_ONCE(gpu->system_drained, false);
+ out:
+-	if (ret)
++	if (ret && !gpu->v500_gfx_quarantined)
+ 		resume_scheduler(gpu);
+ 
+ 	return ret;
+@@ -711,12 +855,26 @@ static int adreno_system_suspend(struct device *dev)
+ static int adreno_system_resume(struct device *dev)
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
++	int ret;
+ 
+ 	if (!gpu)
+ 		return 0;
+ 
++	if (gpu->v500_gfx_parked) {
++		ret = v500_gfx_wake(dev, gpu);
++		if (!ret)
++			resume_scheduler(gpu);
++		else {
++			gpu->v500_gfx_quarantined = true;
++			dev_err(dev, "V500 GFX3D resume blocked before submit: %d\n", ret);
++		}
++		return ret;
++	}
+ 	resume_scheduler(gpu);
+-	return pm_runtime_force_resume(dev);
++	ret = pm_runtime_force_resume(dev);
++	if (of_property_read_bool(dev->of_node, "lge,v500-gfx-suspend-audit"))
++		dev_info(dev, "V500 Adreno wake force_resume=%d\n", ret);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops adreno_pm_ops = {
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
+index 3100957225a70fc189a4a55e87988e674e26f7e7..9868151900bef26f8a29d9477bbd45037ac19e3d 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
+@@ -279,11 +279,13 @@ static void mdp4_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	/* Disable/save vblank irq handling before power is disabled */
+ 	drm_crtc_vblank_off(crtc);
+ 
++	/* No further scanout can retire a previously queued page flip. */
++	atomic_andnot(PENDING_FLIP, &mdp4_crtc->pending);
++	complete_flip(crtc, NULL);
+ 	mdp_irq_unregister(&mdp4_kms->base, &mdp4_crtc->err);
+ 	mdp4_disable(mdp4_kms);
+ 
+ 	if (crtc->state->event && !crtc->state->active) {
+-		WARN_ON(mdp4_crtc->event);
+ 		spin_lock_irqsave(&mdp4_kms->dev->event_lock, flags);
+ 		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+ 		crtc->state->event = NULL;
+@@ -341,6 +343,17 @@ static void mdp4_crtc_atomic_flush(struct drm_crtc *crtc,
+ 
+ 	DBG("%s: event: %p", mdp4_crtc->name, crtc->state->event);
+ 
++	/* commit_planes may flush a disabled CRTC. It cannot generate vblank. */
++	if (!crtc->state->active) {
++		spin_lock_irqsave(&dev->event_lock, flags);
++		if (crtc->state->event) {
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
++			crtc->state->event = NULL;
++		}
++		spin_unlock_irqrestore(&dev->event_lock, flags);
++		return;
++	}
++
+ 	WARN_ON(mdp4_crtc->event);
+ 
+ 	spin_lock_irqsave(&dev->event_lock, flags);
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
+index 39b8fe53c29de4b43ed7bf42f5ec9cc1c2768030..435955735bb35a19981422b20db60e9745c43d36 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
+@@ -6,6 +6,8 @@
+  * Author: Vinay Simha <vinaysimha@inforcecomputing.com>
+  */
+ 
++#include <linux/of.h>
++
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_probe_helper.h>
+ 
+@@ -92,7 +94,7 @@ static void mdp4_dsi_encoder_mode_set(struct drm_encoder *encoder,
+ 	mdp4_write(mdp4_kms, REG_MDP4_DSI_ACTIVE_VEND, 0);
+ }
+ 
+-static void mdp4_dsi_encoder_disable(struct drm_encoder *encoder)
++void mdp4_dsi_encoder_stop(struct drm_encoder *encoder)
+ {
+ 	struct mdp4_dsi_encoder *mdp4_dsi_encoder = to_mdp4_dsi_encoder(encoder);
+ 	struct mdp4_kms *mdp4_kms = get_kms(encoder);
+@@ -115,10 +117,17 @@ static void mdp4_dsi_encoder_disable(struct drm_encoder *encoder)
+ 	mdp4_dsi_encoder->enabled = false;
+ }
+ 
++void mdp4_dsi_encoder_start(struct drm_encoder *encoder)
++{
++	struct mdp4_kms *mdp4_kms = get_kms(encoder);
++
++	mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 1);
++
++}
++
+ static void mdp4_dsi_encoder_enable(struct drm_encoder *encoder)
+ {
+ 	struct mdp4_dsi_encoder *mdp4_dsi_encoder = to_mdp4_dsi_encoder(encoder);
+-	struct mdp4_kms *mdp4_kms = get_kms(encoder);
+ 
+ 	if (mdp4_dsi_encoder->enabled)
+ 		return;
+@@ -134,14 +143,16 @@ static void mdp4_dsi_encoder_enable(struct drm_encoder *encoder)
+ 
+ 	mdp4_crtc_set_intf(encoder->crtc, INTF_DSI_VIDEO, 0);
+ 
+-	mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 1);
++	/* The V500 bridge starts MDP4 after enabling the DSI video host. */
++	if (!of_machine_is_compatible("lg,v500"))
++		mdp4_dsi_encoder_start(encoder);
+ 
+ 	mdp4_dsi_encoder->enabled = true;
+ }
+ 
+ static const struct drm_encoder_helper_funcs mdp4_dsi_encoder_helper_funcs = {
+ 	.mode_set = mdp4_dsi_encoder_mode_set,
+-	.disable = mdp4_dsi_encoder_disable,
++	.disable = mdp4_dsi_encoder_stop,
+ 	.enable = mdp4_dsi_encoder_enable,
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
+index 964573d26d261ec2f3ee53e30c6139704e3a02e5..7b5f8e6b16dc51974c75119f903f21b8e0614573 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
+@@ -5,6 +5,10 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/mfd/qcom_rpm.h>
++#include <linux/reset.h>
++#include <linux/soc/qcom/v500-krait.h>
++#include <linux/suspend.h>
+ 
+ #include <drm/drm_vblank.h>
+ 
+@@ -381,6 +385,67 @@ static void read_mdp_hw_revision(struct mdp4_kms *mdp4_kms,
+ 	DRM_DEV_INFO(dev->dev, "MDP4 version v%d.%d", *major, *minor);
+ }
+ 
++#define V500_MDP4_EBI1_HZ 533000000UL
++
++struct mdp4_ebi1_vote {
++	struct clk *clk;
++	bool enabled;
++	bool system_released;
++};
++
++static void mdp4_put_ebi1_vote(void *data)
++{
++	struct mdp4_ebi1_vote *vote = data;
++
++	if (vote->enabled) {
++		clk_disable_unprepare(vote->clk);
++		vote->enabled = false;
++	}
++}
++
++static int mdp4_enable_ebi1_vote(struct mdp4_ebi1_vote *vote)
++{
++	int ret;
++
++	if (vote->enabled)
++		return 0;
++	ret = clk_set_min_rate(vote->clk, V500_MDP4_EBI1_HZ);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(vote->clk);
++	if (ret) {
++		clk_set_min_rate(vote->clk, 0);
++		return ret;
++	}
++	vote->enabled = true;
++	return 0;
++}
++
++static int mdp4_v500_vote_ebi1(struct device *dev, struct mdp4_kms *mdp4_kms)
++{
++	struct mdp4_ebi1_vote *vote;
++	int ret;
++
++	vote = devm_kzalloc(dev, sizeof(*vote), GFP_KERNEL);
++	if (!vote)
++		return -ENOMEM;
++	vote->clk = devm_clk_get(dev, "ebi1");
++	if (IS_ERR(vote->clk))
++		return PTR_ERR(vote->clk);
++
++	ret = clk_set_rate(vote->clk, V500_MDP4_EBI1_HZ);
++	if (ret)
++		return ret;
++	ret = mdp4_enable_ebi1_vote(vote);
++	if (ret)
++		return ret;
++	mdp4_kms->ebi1 = vote;
++	ret = devm_add_action_or_reset(dev, mdp4_put_ebi1_vote, vote);
++	if (!ret)
++		dev_info(dev, "V500 EBI1 active vote: %lu Hz\n", clk_get_rate(vote->clk));
++	return ret;
++}
++
+ static int mdp4_kms_init(struct drm_device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev->dev);
+@@ -392,6 +457,7 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 	int irq, ret;
+ 	u32 major, minor;
+ 	unsigned long max_clk;
++	bool v500 = of_machine_is_compatible("lg,v500");
+ 
+ 	/* TODO: Chips that aren't apq8064 have a 200 Mhz max_clk */
+ 	max_clk = 266667000;
+@@ -412,6 +478,16 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 	kms = priv->kms;
+ 
+ 	mdp4_kms->dev = dev;
++	if (v500) {
++		mdp4_kms->reset = devm_reset_control_get_exclusive(&pdev->dev, NULL);
++		if (IS_ERR(mdp4_kms->reset)) {
++			ret = PTR_ERR(mdp4_kms->reset);
++			goto fail;
++		}
++		ret = mdp4_v500_vote_ebi1(&pdev->dev, mdp4_kms);
++		if (ret)
++			goto fail;
++	}
+ 
+ 	mdp4_kms->mmio = msm_ioremap(pdev, NULL);
+ 	if (IS_ERR(mdp4_kms->mmio)) {
+@@ -493,11 +569,23 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 	 * we don't disable):
+ 	 */
+ 	mdp4_enable(mdp4_kms);
++
+ 	mdp4_write(mdp4_kms, REG_MDP4_DTV_ENABLE, 0);
+ 	mdp4_write(mdp4_kms, REG_MDP4_LCDC_ENABLE, 0);
+ 	mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 0);
++
++	if (v500) {
++		/* Let the bootloader's last frame finish with the clocks running. */
++		msleep(20);
++
++	}
++	/* Reinitialize the core after quiescing firmware scanout. */
++	ret = reset_control_reset(mdp4_kms->reset);
+ 	mdp4_disable(mdp4_kms);
+-	mdelay(16);
++	if (ret)
++		goto fail;
++	if (!v500)
++		mdelay(16);
+ 
+ 	iommu = iommu_domain_alloc(pdev->dev.bus);
+ 	if (iommu) {
+@@ -555,9 +643,111 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 	return ret;
+ }
+ 
++#if IS_REACHABLE(CONFIG_KRAITCC) && IS_ENABLED(CONFIG_SUSPEND) && IS_ENABLED(CONFIG_CPU_FREQ)
++static struct mdp4_kms *mdp4_v500_standby_kms(struct device *dev)
++{
++	struct msm_drm_private *priv = dev_get_drvdata(dev);
++
++	if (!priv || !priv->kms || !of_machine_is_compatible("lg,v500") ||
++	    v500_krait_standby_is_charger_boot())
++		return NULL;
++	return to_mdp4_kms(to_mdp_kms(priv->kms));
++}
++
++static int mdp4_standby_clocks(struct mdp4_kms *mdp4_kms, bool enable)
++{
++	struct clk_bulk_data clocks[] = {
++		{ .clk = mdp4_kms->clk },
++		{ .clk = mdp4_kms->pclk },
++		{ .clk = mdp4_kms->lut_clk },
++		{ .clk = mdp4_kms->axi_clk },
++	};
++
++	if (enable)
++		return clk_bulk_prepare_enable(ARRAY_SIZE(clocks), clocks);
++	clk_bulk_disable_unprepare(ARRAY_SIZE(clocks), clocks);
++	return 0;
++}
++
++static int mdp4_system_suspend(struct device *dev)
++{
++	struct mdp4_kms *mdp4_kms = mdp4_v500_standby_kms(dev);
++	bool platform = v500_krait_platform_clocks_requested();
++	struct mdp4_ebi1_vote *vote;
++	u32 scanout;
++	int ret;
++
++	if (!mdp4_kms || (!platform && pm_suspend_target_state != PM_SUSPEND_TO_IDLE) ||
++	    !clk_rpm_v500_standby_ebi_l2_enabled())
++		return 0;
++	if (!mdp4_kms->ebi1)
++		return platform ? -ENODEV : 0;
++	vote = mdp4_kms->ebi1;
++
++	/* msm_pm_prepare() has already performed the blocking DRM disable. */
++	ret = mdp4_standby_clocks(mdp4_kms, true);
++	if (ret)
++		return platform ? ret : 0;
++	scanout = mdp4_read(mdp4_kms, REG_MDP4_DSI_ENABLE) |
++		  mdp4_read(mdp4_kms, REG_MDP4_DTV_ENABLE) |
++		  mdp4_read(mdp4_kms, REG_MDP4_LCDC_ENABLE);
++	mdp4_standby_clocks(mdp4_kms, false);
++	if (scanout & BIT(0)) {
++		dev_info(dev, "V500 standby EBI1: MDP4 still scanning out\n");
++		return platform ? -EBUSY : 0;
++	}
++
++	ret = clk_set_min_rate(vote->clk, 0);
++	if (!ret) {
++		mdp4_put_ebi1_vote(vote);
++		vote->system_released = true;
++		dev_info(dev, "V500 standby EBI1: MDP4 vote released after scanout\n");
++	}
++	return platform ? ret : 0;
++}
++
++static int mdp4_system_resume(struct device *dev)
++{
++	struct mdp4_kms *mdp4_kms = mdp4_v500_standby_kms(dev);
++	struct mdp4_ebi1_vote *vote;
++	int ret;
++
++	if (!mdp4_kms || !mdp4_kms->ebi1)
++		return 0;
++	vote = mdp4_kms->ebi1;
++	if (!vote->system_released)
++		return 0;
++	if (!v500_krait_standby_l2_is_ready())
++		return -EBUSY;
++
++	ret = mdp4_enable_ebi1_vote(vote);
++	if (!ret)
++		ret = clk_rpm_v500_ebi1_confirm(V500_MDP4_EBI1_HZ);
++	if (ret)
++		dev_err(dev, "V500 standby EBI1: MDP4 restore failed (%d)\n", ret);
++	else
++		vote->system_released = false;
++	return ret;
++}
++
++static void mdp4_pm_complete(struct device *dev)
++{
++	/* Never restart the hardware scanout before the high vote is ACKed. */
++	if (!mdp4_system_resume(dev))
++		msm_pm_complete(dev);
++}
++
++#define V500_MDP4_STANDBY_OPS \
++	.suspend = mdp4_system_suspend, \
++	.resume = mdp4_system_resume, \
++	.complete = mdp4_pm_complete
++#else
++#define V500_MDP4_STANDBY_OPS .complete = msm_pm_complete
++#endif
++
+ static const struct dev_pm_ops mdp4_pm_ops = {
+ 	.prepare = msm_pm_prepare,
+-	.complete = msm_pm_complete,
++	V500_MDP4_STANDBY_OPS,
+ };
+ 
+ static int mdp4_probe(struct platform_device *pdev)
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
+index 01179e764a294ad8a3948c7de4447eecdf0bab3e..9fa852809a14ab58992e54610942e84d50e790ec 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
+@@ -15,6 +15,7 @@
+ #include "mdp4.xml.h"
+ 
+ struct device_node;
++struct mdp4_ebi1_vote;
+ 
+ struct mdp4_kms {
+ 	struct mdp_kms base;
+@@ -24,6 +25,7 @@ struct mdp4_kms {
+ 	int rev;
+ 
+ 	void __iomem *mmio;
++	struct reset_control *reset;
+ 
+ 	struct regulator *vdd;
+ 
+@@ -31,6 +33,7 @@ struct mdp4_kms {
+ 	struct clk *pclk;
+ 	struct clk *lut_clk;
+ 	struct clk *axi_clk;
++	struct mdp4_ebi1_vote *ebi1;
+ 
+ 	struct mdp_irq error_handler;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
+index b689b618da787a7c6a521d070e5bfd6518ab1be0..6b7774b678646990c54b1cdd0161b27558554e4f 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
+@@ -4,6 +4,8 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ 
++#include <linux/math64.h>
++
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_fourcc.h>
+@@ -266,6 +268,8 @@ static int mdp4_plane_mode_set(struct drm_plane *plane,
+ 	if (src_w != crtc_w) {
+ 		uint32_t sel_unit = SCALE_FIR;
+ 		op_mode |= MDP4_PIPE_OP_MODE_SCALEX_EN;
++		phasex_step = min_t(u64, U32_MAX,
++				    div_u64((u64)src_w << 29, crtc_w));
+ 
+ 		if (MDP_FORMAT_IS_YUV(format)) {
+ 			if (crtc_w > src_w)
+@@ -274,14 +278,14 @@ static int mdp4_plane_mode_set(struct drm_plane *plane,
+ 				sel_unit = SCALE_MN_PHASE;
+ 
+ 			op_mode |= MDP4_PIPE_OP_MODE_SCALEX_UNIT_SEL(sel_unit);
+-			phasex_step = mult_frac(MDP4_VG_PHASE_STEP_DEFAULT,
+-					src_w, crtc_w);
+ 		}
+ 	}
+ 
+ 	if (src_h != crtc_h) {
+ 		uint32_t sel_unit = SCALE_FIR;
+ 		op_mode |= MDP4_PIPE_OP_MODE_SCALEY_EN;
++		phasey_step = min_t(u64, U32_MAX,
++				    div_u64((u64)src_h << 29, crtc_h));
+ 
+ 		if (MDP_FORMAT_IS_YUV(format)) {
+ 
+@@ -291,8 +295,6 @@ static int mdp4_plane_mode_set(struct drm_plane *plane,
+ 				sel_unit = SCALE_MN_PHASE;
+ 
+ 			op_mode |= MDP4_PIPE_OP_MODE_SCALEY_UNIT_SEL(sel_unit);
+-			phasey_step = mult_frac(MDP4_VG_PHASE_STEP_DEFAULT,
+-					src_h, crtc_h);
+ 		}
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index f9e6cbd9e2d2077397d1f2116d7f7f5ad5a6455d..1b9ca4285c5da5aec294efad88780ddb264812c1 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/pm_runtime.h>
++
+ #include "drm/drm_bridge_connector.h"
+ 
+ #include "msm_kms.h"
+@@ -50,6 +52,9 @@ static bool dsi_mgr_power_on_early(struct drm_bridge *bridge)
+ 	 * after it. When that framework is in place then we'll use it and
+ 	 * remove this special case.
+ 	 */
++	if (next_bridge && next_bridge->pre_enable_prev_first)
++		return false;
++
+ 	return !(next_bridge && next_bridge->of_node &&
+ 		 of_device_is_compatible(next_bridge->of_node, "parade,ps8640"));
+ }
+@@ -282,6 +287,10 @@ static void dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
+ 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+ 		return;
+ 
++	if (of_machine_is_compatible("lg,v500") &&
++	    pm_runtime_resume_and_get(&msm_dsi->pdev->dev) < 0)
++		return;
++
+ 	ret = dsi_mgr_phy_enable(id, phy_shared_timings);
+ 	if (ret)
+ 		goto phy_en_fail;
+@@ -309,15 +318,58 @@ static void dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
+ 	msm_dsi_host_enable_irq(host);
+ 	if (is_bonded_dsi && msm_dsi1)
+ 		msm_dsi_host_enable_irq(msm_dsi1->host);
+-
+-	return;
++	goto put_host;
+ 
+ host1_on_fail:
+ 	msm_dsi_host_power_off(host);
+ host_on_fail:
+ 	dsi_mgr_phy_disable(id);
+ phy_en_fail:
+-	return;
++put_host:
++	if (of_machine_is_compatible("lg,v500"))
++		pm_runtime_put(&msm_dsi->pdev->dev);
++}
++
++/*
++ * The V500 bootloader leaves the display in video mode. Bring up the
++ * command link first so the LD083WU1 init commands can complete before
++ * the video engine is allowed to consume pixels from the MDP4.
++ */
++static bool dsi_mgr_v500_video(void)
++{
++	return of_machine_is_compatible("lg,v500");
++}
++
++static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
++{
++	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(dsi_mgr_bridge_get_id(bridge));
++	int ret;
++
++	if (!dsi_mgr_v500_video() || !msm_dsi->phy_enabled)
++		return;
++	ret = msm_dsi_host_enable(msm_dsi->host);
++	if (ret) {
++		dev_err(&msm_dsi->pdev->dev, "Video enable failed: %d\n", ret);
++		return;
++	}
++
++	/* Start the pixel source once the V500 host can consume video. */
++	mdp4_dsi_encoder_start(bridge->encoder);
++}
++
++static void dsi_mgr_bridge_disable(struct drm_bridge *bridge)
++{
++	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(dsi_mgr_bridge_get_id(bridge));
++	int ret;
++
++	if (!dsi_mgr_v500_video() || !msm_dsi->phy_enabled)
++		return;
++
++	/* Stop scanout at the last VSYNC before allowing panel DCS commands. */
++	mdp4_dsi_encoder_stop(bridge->encoder);
++	ret = msm_dsi_host_disable(msm_dsi->host);
++	if (ret)
++		dev_err(&msm_dsi->pdev->dev, "Video disable failed: %d\n", ret);
+ }
+ 
+ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
+@@ -340,12 +392,16 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
+ 	if (!dsi_mgr_power_on_early(bridge))
+ 		dsi_mgr_bridge_power_on(bridge);
+ 
++	if (dsi_mgr_v500_video())
++		return;
++
+ 	ret = msm_dsi_host_enable(host);
+ 	if (ret) {
+ 		pr_err("%s: enable host %d failed, %d\n", __func__, id, ret);
+ 		goto host_en_fail;
+ 	}
+ 
++
+ 	if (is_bonded_dsi && msm_dsi1) {
+ 		ret = msm_dsi_host_enable(msm_dsi1->host);
+ 		if (ret) {
+@@ -398,9 +454,14 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
+ 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+ 		goto disable_phy;
+ 
+-	ret = msm_dsi_host_disable(host);
+-	if (ret)
+-		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
++	if (dsi_mgr_v500_video()) {
++		if (!msm_dsi->phy_enabled)
++			return;
++	} else {
++		ret = msm_dsi_host_disable(host);
++		if (ret)
++			pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
++	}
+ 
+ 	if (is_bonded_dsi && msm_dsi1) {
+ 		ret = msm_dsi_host_disable(msm_dsi1->host);
+@@ -466,6 +527,8 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
+ 
+ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
+ 	.pre_enable = dsi_mgr_bridge_pre_enable,
++	.enable = dsi_mgr_bridge_enable,
++	.disable = dsi_mgr_bridge_disable,
+ 	.post_disable = dsi_mgr_bridge_post_disable,
+ 	.mode_set = dsi_mgr_bridge_mode_set,
+ 	.mode_valid = dsi_mgr_bridge_mode_valid,
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
+index 26c08047e20c8c3bafdb1bf5269716fac7d6e1f9..e9597a7d6829f153d2c66077ae9cb0b19702d16c 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
+@@ -596,6 +596,23 @@ static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
+ 		return -EINVAL;
+ 	}
+ 
++	/* LG's LD083WU1 timing table for a nominal 933 Mb/s per lane. */
++	if (of_machine_is_compatible("lg,v500")) {
++		timing->clk_zero = 0xf9;
++		timing->clk_trail = 0x9b;
++		timing->clk_prepare = 0x3d;
++		timing->hs_exit = 0x44;
++		timing->hs_zero = 0xde;
++		timing->hs_prepare = 0x40;
++		timing->hs_trail = 0x9d;
++		timing->hs_rqst = 0x44;
++		timing->ta_go = 3;
++		timing->ta_sure = 0;
++		timing->ta_get = 4;
++		timing->shared_timings.clk_pre = 0x38;
++		timing->shared_timings.clk_post = 0x20;
++	}
++
+ 	dsi_28nm_phy_regulator_init(phy);
+ 
+ 	dsi_phy_write(base + REG_DSI_28nm_8960_PHY_LDO_CTRL, 0x04);
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 81deb112ea4466e6f06843c927bbdb4673b7d179..9951b15320278812b90974ce90111a800dc57bb8 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -326,6 +326,14 @@ static inline void __init msm_hdmi_register(void) {}
+ static inline void __exit msm_hdmi_unregister(void) {}
+ #endif
+ 
++#ifdef CONFIG_DRM_MSM_MDP4
++void mdp4_dsi_encoder_start(struct drm_encoder *encoder);
++void mdp4_dsi_encoder_stop(struct drm_encoder *encoder);
++#else
++static inline void mdp4_dsi_encoder_start(struct drm_encoder *encoder) {}
++static inline void mdp4_dsi_encoder_stop(struct drm_encoder *encoder) {}
++#endif
++
+ struct msm_dsi;
+ #ifdef CONFIG_DRM_MSM_DSI
+ int dsi_dev_attach(struct platform_device *pdev);
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index 5929ecaa1fcdc12fab2e5f8a47370e5455696b80..797a4ccce3c0555f47a9f283f69086101f4978a2 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -273,6 +273,9 @@ struct msm_gpu {
+ 
+ 	struct msm_gpu_devfreq devfreq;
+ 
++	/* System PM has parked the schedulers and drained active submits. */
++	bool system_drained;
++	bool v500_gfx_parked, v500_gfx_idle, v500_gfx_quarantined;
+ 	uint32_t suspend_count;
+ 
+ 	struct msm_gpu_state *crashstate;
+@@ -633,6 +636,7 @@ void msm_devfreq_idle(struct msm_gpu *gpu);
+ 
+ int msm_gpu_hw_init(struct msm_gpu *gpu);
+ 
++bool a320_v500_system_idle(struct msm_gpu *gpu);
+ void msm_gpu_perfcntr_start(struct msm_gpu *gpu);
+ void msm_gpu_perfcntr_stop(struct msm_gpu *gpu);
+ int msm_gpu_perfcntr_sample(struct msm_gpu *gpu, uint32_t *activetime,
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+index 4e50ac39d7c849cf61b898c54883bb1cd66fdf3f..00cecb7984a69852fde1f90e766a15321b501c36 100644
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -97,7 +97,10 @@ static int msm_devfreq_get_dev_status(struct device *dev,
+ 	}
+ 
+ 	busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
+-	busy_time = busy_cycles - df->busy_cycles;
++	/* A GPU reset can clear the hardware counter after devfreq resumes. */
++	busy_time = 0;
++	if (busy_cycles >= df->busy_cycles)
++		busy_time = busy_cycles - df->busy_cycles;
+ 	df->busy_cycles = busy_cycles;
+ 
+ 	mutex_unlock(&df->lock);
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index a582ddd583c242157b896d0ef83d9acc13ea39e3..a2bcf01984c9cfd0b42c8ea7df71a52a2886368c 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -272,6 +272,12 @@ config DRM_PANEL_SAMSUNG_LD9040
+ 	depends on OF && SPI
+ 	select VIDEOMODE_HELPERS
+ 
++config DRM_PANEL_LG_LD083WU1
++	tristate "LG Display LD083WU1 panel"
++	depends on OF && DRM_MIPI_DSI
++	help
++	  Enable the 1200x1920 MIPI DSI panel in the LG G Pad 8.3 V500.
++
+ config DRM_PANEL_LG_LB035Q02
+ 	tristate "LG LB035Q024573 RGB panel"
+ 	depends on GPIOLIB && OF && SPI
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 34e717382dbb65145deaedeff8b5491a629e4b46..7953e1f76a03923e0b3e03d4d9926010cf6c017c 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -24,6 +24,7 @@ obj-$(CONFIG_DRM_PANEL_KHADAS_TS050) += panel-khadas-ts050.o
+ obj-$(CONFIG_DRM_PANEL_KINGDISPLAY_KD097D04) += panel-kingdisplay-kd097d04.o
+ obj-$(CONFIG_DRM_PANEL_LEADTEK_LTK050H3146W) += panel-leadtek-ltk050h3146w.o
+ obj-$(CONFIG_DRM_PANEL_LEADTEK_LTK500HD1829) += panel-leadtek-ltk500hd1829.o
++obj-$(CONFIG_DRM_PANEL_LG_LD083WU1) += panel-lg-ld083wu1.o
+ obj-$(CONFIG_DRM_PANEL_LG_LB035Q02) += panel-lg-lb035q02.o
+ obj-$(CONFIG_DRM_PANEL_LG_LG4573) += panel-lg-lg4573.o
+ obj-$(CONFIG_DRM_PANEL_NEC_NL8048HL11) += panel-nec-nl8048hl11.o
+diff --git a/drivers/gpu/drm/panel/panel-lg-ld083wu1.c b/drivers/gpu/drm/panel/panel-lg-ld083wu1.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..59dd98bfea8053d200477ea45ff1becf686f36c5
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-lg-ld083wu1.c
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LG Display LD083WU1 on the LG V500.
++ * Timing and DCS commands from the V500 GPL kernel's
++ * mipi_lgit_video_wuxga_pt.c and board-awifi-display.c.
++ */
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/of.h>
++
++#include <drm/drm_connector.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <video/mipi_display.h>
++
++static const struct drm_display_mode ld083wu1_mode = {
++	/* The APQ8064 DSI PLL can generate 155 MHz on its clock grid. */
++	.clock = 155000,
++	.hdisplay = 1200,
++	.hsync_start = 1200 + 44,
++	.hsync_end = 1200 + 44 + 32,
++	.htotal = 1200 + 44 + 32 + 60,
++	.vdisplay = 1920,
++	.vsync_start = 1920 + 5,
++	.vsync_end = 1920 + 5 + 5,
++	.vtotal = 1920 + 5 + 5 + 10,
++	.width_mm = 112,
++	.height_mm = 179,
++};
++
++static int ld083wu1_prepare(struct drm_panel *panel)
++{
++	struct mipi_dsi_device *dsi = to_mipi_dsi_device(panel->dev);
++	int ret;
++	u8 status;
++
++	/* Match the LG power-on delay after the host has enabled its rails. */
++	msleep(180);
++	mipi_dsi_dcs_write_seq(dsi, MIPI_DCS_SET_ADDRESS_MODE, 0x40);
++	ret = mipi_dsi_dcs_set_pixel_format(dsi, 0x70);
++	if (ret < 0)
++		return ret;
++	mipi_dsi_dcs_write_seq(dsi, 0xbb, 0xff);
++	mipi_dsi_dcs_write_seq(dsi, 0xb9, 0x00);
++	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
++	if (ret < 0)
++		return ret;
++	msleep(120);
++	ret = mipi_dsi_dcs_set_display_on(dsi);
++	if (ret < 0)
++		return ret;
++
++	ret = mipi_dsi_dcs_get_power_mode(dsi, &status);
++	if (ret < 0)
++		dev_warn(panel->dev, "LD083WU1 init sent, power-mode read failed: %d\n", ret);
++	else
++		dev_info(panel->dev, "LD083WU1 power mode after init: %#02x\n", status);
++
++	return 0;
++}
++
++static int ld083wu1_unprepare(struct drm_panel *panel)
++{
++	struct mipi_dsi_device *dsi = to_mipi_dsi_device(panel->dev);
++
++	int ret;
++
++	ret = mipi_dsi_dcs_set_display_off(dsi);
++	if (ret < 0)
++		return ret;
++	ret = mipi_dsi_dcs_enter_sleep_mode(dsi);
++	if (ret < 0)
++		return ret;
++	msleep(120);
++
++	return 0;
++}
++
++static int ld083wu1_get_modes(struct drm_panel *panel,
++			     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &ld083wu1_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_probed_add(connector, mode);
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	connector->display_info.bpc = 8;
++
++	return 1;
++}
++
++static const struct drm_panel_funcs ld083wu1_funcs = {
++	.prepare = ld083wu1_prepare,
++	.unprepare = ld083wu1_unprepare,
++	.get_modes = ld083wu1_get_modes,
++};
++
++static int ld083wu1_probe(struct mipi_dsi_device *dsi)
++{
++	struct drm_panel *panel;
++	int ret;
++
++	panel = devm_kzalloc(&dsi->dev, sizeof(*panel), GFP_KERNEL);
++	if (!panel)
++		return -ENOMEM;
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
++			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_NO_EOT_PACKET;
++
++	drm_panel_init(panel, &dsi->dev, &ld083wu1_funcs, DRM_MODE_CONNECTOR_DSI);
++	panel->prepare_prev_first = true;
++	ret = drm_panel_of_backlight(panel);
++	if (ret)
++		return ret;
++	mipi_dsi_set_drvdata(dsi, panel);
++	drm_panel_add(panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret)
++		drm_panel_remove(panel);
++
++	return ret;
++}
++
++static void ld083wu1_remove(struct mipi_dsi_device *dsi)
++{
++	mipi_dsi_detach(dsi);
++	drm_panel_remove(mipi_dsi_get_drvdata(dsi));
++}
++
++static const struct of_device_id ld083wu1_of_match[] = {
++	{ .compatible = "lg,ld083wu1" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ld083wu1_of_match);
++
++static struct mipi_dsi_driver ld083wu1_driver = {
++	.probe = ld083wu1_probe,
++	.remove = ld083wu1_remove,
++	.driver = {
++		.name = "panel-lg-ld083wu1",
++		.of_match_table = ld083wu1_of_match,
++	},
++};
++module_mipi_dsi_driver(ld083wu1_driver);
++
++MODULE_DESCRIPTION("LG Display LD083WU1 MIPI DSI panel");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iommu/msm_iommu.c b/drivers/iommu/msm_iommu.c
+index 16179a9a728300934f23f3c919bb9c200b16a728..385355fc8005fc5ede1da5d26a6e90331baceb48 100644
+--- a/drivers/iommu/msm_iommu.c
++++ b/drivers/iommu/msm_iommu.c
+@@ -15,6 +15,7 @@
+ #include <linux/list.h>
+ #include <linux/spinlock.h>
+ #include <linux/slab.h>
++#include <linux/soc/qcom/v500-footswitch.h>
+ #include <linux/iommu.h>
+ #include <linux/clk.h>
+ #include <linux/err.h>
+@@ -38,11 +39,11 @@ static LIST_HEAD(qcom_iommu_devices);
+ static struct iommu_ops msm_iommu_ops;
+ 
+ struct msm_priv {
++	bool v500_gfx_bound;
+ 	struct list_head list_attached;
+ 	struct iommu_domain domain;
+ 	struct io_pgtable_cfg	cfg;
+ 	struct io_pgtable_ops	*iop;
+-	struct device		*dev;
+ 	spinlock_t		pgtlock; /* pagetable lock */
+ };
+ 
+@@ -51,7 +52,7 @@ static struct msm_priv *to_msm_priv(struct iommu_domain *dom)
+ 	return container_of(dom, struct msm_priv, domain);
+ }
+ 
+-static int __enable_clocks(struct msm_iommu_dev *iommu)
++static int msm_iommu_enable_hw(struct msm_iommu_dev *iommu)
+ {
+ 	int ret;
+ 
+@@ -68,13 +69,50 @@ static int __enable_clocks(struct msm_iommu_dev *iommu)
+ 	return ret;
+ }
+ 
+-static void __disable_clocks(struct msm_iommu_dev *iommu)
++static void msm_iommu_disable_hw(struct msm_iommu_dev *iommu)
+ {
+ 	if (iommu->clk)
+ 		clk_disable(iommu->clk);
+ 	clk_disable(iommu->pclk);
+ }
+ 
++static DEFINE_SPINLOCK(v500_gfx_mmio_lock);
++static DECLARE_RWSEM(v500_gfx_lifetime);
++
++static void v500_mmio_put(struct msm_iommu_dev *iommu)
++{
++	unsigned long flags;
++	spin_lock_irqsave(&v500_gfx_mmio_lock, flags);
++	iommu->v500_users--;
++	spin_unlock_irqrestore(&v500_gfx_mmio_lock, flags);
++}
++
++static int __enable_clocks(struct msm_iommu_dev *iommu)
++{
++	unsigned long flags;
++	int ret;
++	if (!iommu->v500_port)
++		return msm_iommu_enable_hw(iommu);
++	spin_lock_irqsave(&v500_gfx_mmio_lock, flags);
++	if (iommu->v500_blocked) {
++		spin_unlock_irqrestore(&v500_gfx_mmio_lock, flags);
++		return -EBUSY;
++	}
++	iommu->v500_users++;
++	spin_unlock_irqrestore(&v500_gfx_mmio_lock, flags);
++	ret = msm_iommu_enable_hw(iommu);
++	if (ret)
++		v500_mmio_put(iommu);
++	return ret;
++}
++
++static void __disable_clocks(struct msm_iommu_dev *iommu)
++{
++	msm_iommu_disable_hw(iommu);
++	if (iommu->v500_port)
++		v500_mmio_put(iommu);
++}
++
+ static void msm_iommu_reset(void __iomem *base, int ncb)
+ {
+ 	int ctx;
+@@ -142,7 +180,6 @@ static void __flush_iotlb_range(unsigned long iova, size_t size,
+ 	struct msm_iommu_dev *iommu = NULL;
+ 	struct msm_iommu_ctx_dev *master;
+ 	int ret = 0;
+-	int temp_size;
+ 
+ 	list_for_each_entry(iommu, &priv->list_attached, dom_node) {
+ 		ret = __enable_clocks(iommu);
+@@ -150,14 +187,12 @@ static void __flush_iotlb_range(unsigned long iova, size_t size,
+ 			goto fail;
+ 
+ 		list_for_each_entry(master, &iommu->ctx_list, list) {
+-			temp_size = size;
+-			do {
+-				iova &= TLBIVA_VA;
+-				iova |= GET_CONTEXTIDR_ASID(iommu->base,
+-							    master->num);
+-				SET_TLBIVA(iommu->base, master->num, iova);
+-				iova += granule;
+-			} while (temp_size -= granule);
++			u32 asid = GET_CONTEXTIDR_ASID(iommu->base, master->num);
++			size_t offset;
++
++			for (offset = 0; offset < size; offset += granule)
++				SET_TLBIVA(iommu->base, master->num,
++					   ((iova + offset) & TLBIVA_VA) | asid);
+ 		}
+ 
+ 		__disable_clocks(iommu);
+@@ -210,7 +245,7 @@ static void config_mids(struct msm_iommu_dev *iommu,
+ 
+ 	for (i = 0; i < master->num_mids; i++) {
+ 		mid = master->mids[i];
+-		ctx = master->num;
++		ctx = iommu->v500_guard ? mid / 16 : master->num;
+ 
+ 		SET_M2VCBR_N(iommu->base, mid, 0);
+ 		SET_CBACR_N(iommu->base, ctx, 0);
+@@ -255,7 +290,7 @@ static void __reset_context(void __iomem *base, int ctx)
+ }
+ 
+ static void __program_context(void __iomem *base, int ctx,
+-			      struct msm_priv *priv)
++			      struct msm_priv *priv, unsigned int irq_index)
+ {
+ 	__reset_context(base, ctx);
+ 
+@@ -281,8 +316,7 @@ static void __program_context(void __iomem *base, int ctx,
+ 	/* Invalidate the TLB for this context */
+ 	SET_CTX_TLBIALL(base, ctx, 0);
+ 
+-	/* Set interrupt number to "secure" interrupt */
+-	SET_IRPTNDX(base, ctx, 0);
++	SET_IRPTNDX(base, ctx, irq_index);
+ 
+ 	/* Enable context fault interrupt */
+ 	SET_CFEIE(base, ctx, 1);
+@@ -302,6 +336,352 @@ static void __program_context(void __iomem *base, int ctx,
+ 	SET_M(base, ctx, 1);
+ }
+ 
++struct v500_gfx_bank {
++	struct msm_iommu_dev *iommu;
++	struct msm_iommu_ctx_dev *master;
++	u32 idr, cr, sctlr, actlr, bfbcr, contextidr, cbacr, routing[32];
++};
++
++static struct v500_gfx_bank v500_banks[2];
++static struct msm_priv *v500_gfx_domain;
++static unsigned long v500_ring_iova;
++static phys_addr_t v500_ring_phys;
++
++/* LG's two clocks are on here, the GPU is quiescent and both IOMMU IRQs
++ * are masked. On this board the normal (nonsecure) global aperture reads
++ * zero even across a successful KGSL rail cycle. Its two context banks,
++ * page-table bases, faults and translation requests are directly visible.
++ */
++static int v500_lg_walkers(struct v500_gfx_bank *bank, bool restore)
++{
++	struct msm_iommu_dev *iommu = bank->iommu;
++	struct msm_priv *domains[] = { v500_gfx_domain, iommu->v500_guard };
++	void __iomem *base = iommu->base;
++	int cb, i, ret;
++	u32 par;
++	phys_addr_t phys;
++	const char *reason = "global aperture";
++
++	ret = msm_iommu_enable_hw(iommu);
++	if (ret)
++		return ret;
++	ret = -EIO;
++	if (GET_IDR(base) || GET_CR(base) || GET_RPU_ACR(base) || GET_ESR(base) ||
++	    GET_CBACR_N(base, 0) || GET_CBACR_N(base, 1) || iommu->v500_context_fault)
++		goto out;
++	for (i = 0; i < 32; i++)
++		if (bank->master->mids[i] != i || GET_M2VCBR_N(base, i))
++			goto out;
++	reason = "unowned bank";
++	if (GET_SCTLR(base, 2) || GET_FSR(base, 2) ||
++	    GET_TTBR0(base, 2) || GET_TTBR1(base, 2))
++		goto out;
++	reason = "distinct page tables";
++	if (domains[0]->cfg.arm_v7s_cfg.ttbr == domains[1]->cfg.arm_v7s_cfg.ttbr)
++		goto out;
++	for (cb = 0; cb < ARRAY_SIZE(domains); cb++) {
++		struct io_pgtable_cfg *cfg = &domains[cb]->cfg;
++
++		/* Check for a real fault before reinitializing any context. */
++		reason = cb ? "guard fault" : "GPU fault";
++		if (GET_FSR(base, cb))
++			goto out;
++		if (restore)
++			__program_context(base, cb, domains[cb], 1);
++		reason = cb ? "guard configuration" : "GPU configuration";
++		if (!GET_M(base, cb) || GET_TTBR0(base, cb) != cfg->arm_v7s_cfg.ttbr ||
++		    GET_TTBR1(base, cb) || GET_TTBCR(base, cb) != cfg->arm_v7s_cfg.tcr ||
++		    GET_PRRR(base, cb) != cfg->arm_v7s_cfg.prrr ||
++		    GET_NMRR(base, cb) != cfg->arm_v7s_cfg.nmrr ||
++		    GET_V2PCFG(base, cb) != 3 || GET_TLBMCFG(base, cb) != 3)
++			goto out;
++		SET_CTX_TLBIALL(base, cb, 0);
++		SET_V2PPR(base, cb, v500_ring_iova & V2Pxx_VA);
++		par = GET_PAR(base, cb);
++		if (cb == 0) {
++			reason = "GPU ring translation";
++			phys = par & PAR_NOFAULT_SS ?
++				(par & 0xff000000) | (v500_ring_iova & 0xffffff) :
++				(par & PAGE_MASK) | (v500_ring_iova & ~PAGE_MASK);
++			if ((par & FAULT) || phys != v500_ring_phys)
++				goto out;
++		} else {
++			/* The separately allocated, empty page table cannot translate
++			 * any address. A failing context request only writes PAR.
++			 */
++			reason = "guard translation";
++			if ((par & (FAULT | FAULT_TF)) != (FAULT | FAULT_TF) ||
++			    GET_FSR(base, cb))
++				goto out;
++		}
++	}
++	dev_info(iommu->dev,
++		 "V500 GFX LG %s cb0=ring cb1=blocked cb2=unused routes=LG-0/32\n",
++		 restore ? "restore" : "capture");
++	ret = 0;
++out:
++	if (ret)
++		dev_info(iommu->dev, "V500 GFX LG %s failed: %s\n",
++			 restore ? "restore" : "capture", reason);
++	msm_iommu_disable_hw(iommu);
++	return ret;
++}
++
++/* GPU DMA is parked. Both IOMMU fault IRQs and all ordinary MMIO users
++ * are excluded. Read back the exact live routes and both page-table walkers.
++ */
++static int v500_check_bank(struct v500_gfx_bank *bank, bool restore)
++{
++	struct msm_iommu_dev *iommu = bank->iommu;
++	struct msm_iommu_ctx_dev *master = bank->master;
++	struct io_pgtable_cfg *cfg = &v500_gfx_domain->cfg;
++	struct v500_gfx_bank readback = { .iommu = iommu, .master = master };
++	void __iomem *base = iommu->base;
++	int c = master->num, i, ret;
++	u32 par, pa, expected_route, valid_routes = 0;
++	const char *phase = restore ? "restore" : "capture";
++
++	/* Read each value only once. Report the exact first failed comparison,
++	 * together with the visibility of the global aperture on this master.
++	 */
++#define V500_CHECK(reg, idx, actual, expected) do {			\
++	u32 got_ = (actual), want_ = (expected);				\
++	if (got_ != want_) {						\
++		dev_info(iommu->dev,					\
++			 "V500 GFX IOMMU %s cb=%d %s[%d]=%#x expected=%#x idr=%#x cr=%#x routes=%u/32\n", \
++			 phase, c, reg, idx, got_, want_, readback.idr,	\
++			 readback.cr, valid_routes);			\
++		goto out;						\
++	}								\
++} while (0)
++
++	if (iommu->v500_guard)
++		return v500_lg_walkers(bank, restore);
++	ret = msm_iommu_enable_hw(iommu);
++	if (ret) {
++		dev_info(iommu->dev, "V500 GFX IOMMU %s clocks=%d\n", phase, ret);
++		return ret;
++	}
++	ret = -EIO;
++	if (restore) {
++		SET_CR(base, TLBLKCRWE);
++		SET_GLOBAL_TLBIALL(base, 0);
++		config_mids(iommu, master);
++		__program_context(base, c, v500_gfx_domain, 0);
++	}
++	readback.idr = GET_IDR(base);
++	readback.cr = GET_CR(base);
++	readback.sctlr = GET_SCTLR(base, c);
++	readback.actlr = GET_ACTLR(base, c);
++	readback.bfbcr = GET_BFBCR(base, c);
++	readback.contextidr = GET_CONTEXTIDR(base, c);
++	readback.cbacr = GET_CBACR_N(base, c);
++	expected_route = (c << CBNDX_SHIFT) | (3 << NSCFG_SHIFT);
++	for (i = 0; i < ARRAY_SIZE(readback.routing); i++) {
++		readback.routing[i] = GET_M2VCBR_N(base, i);
++		if ((readback.routing[i] & (NSCFG | VMID | CBNDX)) == expected_route)
++			valid_routes++;
++	}
++
++	/* A working context-bank page walk is independently observable even
++	 * when the master does not expose the global stream routing window.
++	 */
++	V500_CHECK("ESR", 0, GET_ESR(base), 0);
++	V500_CHECK("FSR", c, GET_FSR(base, c), 0);
++	V500_CHECK("SCTLR.M", c, readback.sctlr & M, M);
++	V500_CHECK("TTBR0", c, GET_TTBR0(base, c), cfg->arm_v7s_cfg.ttbr);
++	V500_CHECK("TTBR1", c, GET_TTBR1(base, c), 0);
++	V500_CHECK("TTBCR", c, GET_TTBCR(base, c), cfg->arm_v7s_cfg.tcr);
++	V500_CHECK("PRRR", c, GET_PRRR(base, c), cfg->arm_v7s_cfg.prrr);
++	V500_CHECK("NMRR", c, GET_NMRR(base, c), cfg->arm_v7s_cfg.nmrr);
++	for (i = 0; i < iommu->ncb; i++) {
++		if (i == c)
++			continue;
++		V500_CHECK("unused.SCTLR", i, GET_SCTLR(base, i), 0);
++		V500_CHECK("unused.FSR", i, GET_FSR(base, i), 0);
++		V500_CHECK("unused.TTBR0", i, GET_TTBR0(base, i), 0);
++		V500_CHECK("unused.TTBR1", i, GET_TTBR1(base, i), 0);
++	}
++	SET_CTX_TLBIALL(base, c, 0);
++	SET_V2PPR(base, c, v500_ring_iova & V2Pxx_VA);
++	par = GET_PAR(base, c);
++	V500_CHECK("PAR.fault", c, par & FAULT, 0);
++	pa = (par & PAR_NOFAULT_SS) ?
++		(par & 0xff000000) | (v500_ring_iova & 0xffffff) :
++		(par & PAGE_MASK) | (v500_ring_iova & ~PAGE_MASK);
++	V500_CHECK("ring.PA", c, pa, v500_ring_phys);
++	dev_info(iommu->dev, "V500 GFX IOMMU %s cb=%d ring-translation=1 idr=%#x cr=%#x mid0=%#x routes=%u/32\n",
++		 phase, c, readback.idr, readback.cr, readback.routing[0], valid_routes);
++
++	V500_CHECK("CR", 0, readback.cr, TLBLKCRWE);
++	V500_CHECK("RPU_ACR", 0, GET_RPU_ACR(base), 0);
++	V500_CHECK("TESTBUSCR", 0, GET_TESTBUSCR(base), 0);
++	for (i = 0; i < ARRAY_SIZE(readback.routing); i++) {
++		V500_CHECK("DT.MID", i, master->mids[i], i);
++		V500_CHECK("M2VCBR", i, readback.routing[i] & (NSCFG | VMID | CBNDX),
++			   expected_route);
++		if (restore)
++			V500_CHECK("saved.M2VCBR", i, readback.routing[i], bank->routing[i]);
++	}
++	if (restore) {
++		V500_CHECK("saved.IDR", 0, readback.idr, bank->idr);
++		V500_CHECK("saved.SCTLR", c, readback.sctlr, bank->sctlr);
++		V500_CHECK("saved.ACTLR", c, readback.actlr, bank->actlr);
++		V500_CHECK("saved.BFBCR", c, readback.bfbcr, bank->bfbcr);
++		V500_CHECK("saved.CONTEXTIDR", c, readback.contextidr, bank->contextidr);
++		V500_CHECK("saved.CBACR", c, readback.cbacr, bank->cbacr);
++	} else {
++		*bank = readback;
++	}
++	ret = 0;
++out:
++	msm_iommu_disable_hw(iommu);
++	return ret;
++#undef V500_CHECK
++}
++
++static void v500_gfx_open(void)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(v500_banks); i++)
++		enable_irq(v500_banks[i].iommu->irq);
++	v500_gfx_domain = NULL;
++	up_read_non_owner(&v500_gfx_lifetime);
++}
++
++/* The matched DT is fixed and the bound GPU/device PM callbacks exclude
++ * component teardown. Hold the driver/device context for the full sleep.
++ */
++int v500_gpu_iommu_park(struct device *dev, unsigned long ring_iova)
++{
++	struct iommu_domain *domain;
++	struct msm_iommu_dev *iommu;
++	struct msm_iommu_ctx_dev *master;
++	struct msm_priv *priv;
++	unsigned long flags;
++	int slot, i, ret = -EBUSY;
++
++	if (v500_gfx_domain || !ring_iova || !of_machine_is_compatible("lg,v500"))
++		return -ENODEV;
++	down_read_non_owner(&v500_gfx_lifetime);
++	domain = iommu_get_domain_for_dev(dev);
++	if (!domain || domain->ops != msm_iommu_ops.default_domain_ops ||
++	    !to_msm_priv(domain)->v500_gfx_bound) {
++		up_read_non_owner(&v500_gfx_lifetime);
++		return -ENODEV;
++	}
++	priv = to_msm_priv(domain);
++	memset(v500_banks, 0, sizeof(v500_banks));
++	spin_lock_irqsave(&msm_iommu_lock, flags);
++	list_for_each_entry(iommu, &priv->list_attached, dom_node) {
++		slot = iommu->v500_port - 1;
++		if (slot < 0 || slot >= ARRAY_SIZE(v500_banks) || v500_banks[slot].iommu ||
++		    iommu->ncb != 3 || !list_is_singular(&iommu->ctx_list))
++			goto unlock;
++		master = list_first_entry(&iommu->ctx_list, struct msm_iommu_ctx_dev, list);
++		if (master->of_node != dev->of_node || master->num != 0 ||
++		    master->num_mids != 32 ||
++		    bitmap_weight(iommu->context_map, iommu->ncb) != (iommu->v500_guard ? 2 : 1) ||
++		    (iommu->v500_guard && !test_bit(1, iommu->context_map)) ||
++		    !test_bit(master->num, iommu->context_map))
++			goto unlock;
++		v500_banks[slot].iommu = iommu;
++		v500_banks[slot].master = master;
++	}
++	if (!v500_banks[0].iommu || !v500_banks[1].iommu)
++		goto unlock;
++	spin_lock(&v500_gfx_mmio_lock);
++	if (!v500_banks[0].iommu->v500_users && !v500_banks[1].iommu->v500_users) {
++		v500_banks[0].iommu->v500_blocked = true;
++		v500_banks[1].iommu->v500_blocked = true;
++		ret = 0;
++	}
++	spin_unlock(&v500_gfx_mmio_lock);
++unlock:
++	spin_unlock_irqrestore(&msm_iommu_lock, flags);
++	if (ret) {
++		up_read_non_owner(&v500_gfx_lifetime);
++		return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(v500_banks); i++)
++		disable_irq(v500_banks[i].iommu->irq);
++	v500_gfx_domain = priv;
++	v500_ring_iova = ring_iova;
++	spin_lock_irqsave(&priv->pgtlock, flags);
++	v500_ring_phys = priv->iop->iova_to_phys(priv->iop, ring_iova);
++	spin_unlock_irqrestore(&priv->pgtlock, flags);
++	ret = -EFAULT;
++	if (v500_ring_phys) {
++		ret = 0;
++		for (i = 0; i < ARRAY_SIZE(v500_banks); i++) {
++			int status = v500_check_bank(&v500_banks[i], false);
++
++			if (status && !ret)
++				ret = status;
++		}
++	}
++	if (!ret) {
++		/* Exercise the actual cold restore while the island is still on.
++		 * Keep a failed restore isolated, without issuing an RPM bus halt.
++		 */
++		for (i = 0; i < ARRAY_SIZE(v500_banks); i++)
++			if (v500_check_bank(&v500_banks[i], true))
++				return -EUCLEAN;
++	} else {
++		/* A parallel page-table update may have deferred an invalidate. */
++		spin_lock_irqsave(&priv->pgtlock, flags);
++		for (i = 0; i < ARRAY_SIZE(v500_banks); i++) {
++			iommu = v500_banks[i].iommu;
++			if (msm_iommu_enable_hw(iommu)) {
++				spin_unlock_irqrestore(&priv->pgtlock, flags);
++				return -EUCLEAN;
++			}
++			SET_CTX_TLBIALL(iommu->base, v500_banks[i].master->num, 0);
++			msm_iommu_disable_hw(iommu);
++		}
++		spin_lock(&v500_gfx_mmio_lock);
++		for (i = 0; i < ARRAY_SIZE(v500_banks); i++)
++			v500_banks[i].iommu->v500_blocked = false;
++		spin_unlock(&v500_gfx_mmio_lock);
++		spin_unlock_irqrestore(&priv->pgtlock, flags);
++		v500_gfx_open();
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(v500_gpu_iommu_park);
++
++int v500_gpu_iommu_resume(void)
++{
++	struct msm_priv *priv = v500_gfx_domain;
++	unsigned long flags;
++	int i, ret;
++
++	if (!priv)
++		return -EINVAL;
++	/* All writes to this page table serialize with pgtlock. Resume every
++	 * walker and flush the complete TLB before releasing the MMIO gate.
++	 */
++	spin_lock_irqsave(&priv->pgtlock, flags);
++	for (i = 0; i < ARRAY_SIZE(v500_banks); i++) {
++		ret = v500_check_bank(&v500_banks[i], true);
++		if (ret)
++			break;
++	}
++	if (!ret) {
++		spin_lock(&v500_gfx_mmio_lock);
++		for (i = 0; i < ARRAY_SIZE(v500_banks); i++)
++			v500_banks[i].iommu->v500_blocked = false;
++		spin_unlock(&v500_gfx_mmio_lock);
++	}
++	spin_unlock_irqrestore(&priv->pgtlock, flags);
++	if (!ret)
++		v500_gfx_open();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(v500_gpu_iommu_resume);
++
++
+ static struct iommu_domain *msm_iommu_domain_alloc(unsigned type)
+ {
+ 	struct msm_priv *priv;
+@@ -326,7 +706,7 @@ static struct iommu_domain *msm_iommu_domain_alloc(unsigned type)
+ 	return NULL;
+ }
+ 
+-static void msm_iommu_domain_free(struct iommu_domain *domain)
++static void msm_iommu_free_unlocked(struct iommu_domain *domain)
+ {
+ 	struct msm_priv *priv;
+ 	unsigned long flags;
+@@ -337,7 +717,18 @@ static void msm_iommu_domain_free(struct iommu_domain *domain)
+ 	spin_unlock_irqrestore(&msm_iommu_lock, flags);
+ }
+ 
+-static int msm_iommu_domain_config(struct msm_priv *priv)
++static void msm_iommu_domain_free(struct iommu_domain *domain)
++{
++	bool linked = to_msm_priv(domain)->v500_gfx_bound;
++	if (linked)
++		down_write(&v500_gfx_lifetime);
++	msm_iommu_free_unlocked(domain);
++	if (linked)
++		up_write(&v500_gfx_lifetime);
++}
++
++static int msm_iommu_domain_config(struct msm_priv *priv,
++				   struct msm_iommu_dev *iommu)
+ {
+ 	spin_lock_init(&priv->pgtlock);
+ 
+@@ -346,12 +737,12 @@ static int msm_iommu_domain_config(struct msm_priv *priv)
+ 		.ias = 32,
+ 		.oas = 32,
+ 		.tlb = &msm_iommu_flush_ops,
+-		.iommu_dev = priv->dev,
++		.iommu_dev = iommu->dev,
+ 	};
+ 
+ 	priv->iop = alloc_io_pgtable_ops(ARM_V7S, &priv->cfg, priv);
+ 	if (!priv->iop) {
+-		dev_err(priv->dev, "Failed to allocate pgtable\n");
++		dev_err(iommu->dev, "Failed to allocate pgtable\n");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -367,10 +758,10 @@ static struct msm_iommu_dev *find_iommu_for_dev(struct device *dev)
+ 	struct msm_iommu_ctx_dev *master;
+ 
+ 	list_for_each_entry(iommu, &qcom_iommu_devices, dev_node) {
+-		master = list_first_entry(&iommu->ctx_list,
+-					  struct msm_iommu_ctx_dev,
+-					  list);
+-		if (master->of_node == dev->of_node) {
++		master = list_first_entry_or_null(&iommu->ctx_list,
++						  struct msm_iommu_ctx_dev,
++						  list);
++		if (master && master->of_node == dev->of_node) {
+ 			ret = iommu;
+ 			break;
+ 		}
+@@ -394,7 +785,7 @@ static struct iommu_device *msm_iommu_probe_device(struct device *dev)
+ 	return &iommu->iommu;
+ }
+ 
+-static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
++static int msm_iommu_attach_unlocked(struct iommu_domain *domain, struct device *dev)
+ {
+ 	int ret = 0;
+ 	unsigned long flags;
+@@ -402,15 +793,22 @@ static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
+ 	struct msm_priv *priv = to_msm_priv(domain);
+ 	struct msm_iommu_ctx_dev *master;
+ 
+-	priv->dev = dev;
+-	msm_iommu_domain_config(priv);
++	spin_lock_irqsave(&msm_iommu_lock, flags);
++	iommu = find_iommu_for_dev(dev);
++	spin_unlock_irqrestore(&msm_iommu_lock, flags);
++	if (!iommu)
++		return -ENODEV;
++
++	ret = msm_iommu_domain_config(priv, iommu);
++	if (ret)
++		return ret;
+ 
+ 	spin_lock_irqsave(&msm_iommu_lock, flags);
+ 	list_for_each_entry(iommu, &qcom_iommu_devices, dev_node) {
+-		master = list_first_entry(&iommu->ctx_list,
+-					  struct msm_iommu_ctx_dev,
+-					  list);
+-		if (master->of_node == dev->of_node) {
++		master = list_first_entry_or_null(&iommu->ctx_list,
++						  struct msm_iommu_ctx_dev,
++						  list);
++		if (master && master->of_node == dev->of_node) {
+ 			ret = __enable_clocks(iommu);
+ 			if (ret)
+ 				goto fail;
+@@ -428,9 +826,11 @@ static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
+ 					ret = -ENODEV;
+ 					goto fail;
+ 				}
++				if (iommu->v500_guard)
++					__program_context(iommu->base, 1, iommu->v500_guard, 1);
+ 				config_mids(iommu, master);
+ 				__program_context(iommu->base, master->num,
+-						  priv);
++						  priv, iommu->v500_guard ? 1 : 0);
+ 			}
+ 			__disable_clocks(iommu);
+ 			list_add(&iommu->dom_node, &priv->list_attached);
+@@ -443,7 +843,20 @@ static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
+ 	return ret;
+ }
+ 
+-static void msm_iommu_detach_dev(struct iommu_domain *domain,
++static int msm_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
++{
++	int ret;
++	if (!of_property_read_bool(dev->of_node, "lge,v500-active-gfx-sleep"))
++		return msm_iommu_attach_unlocked(domain, dev);
++	down_write(&v500_gfx_lifetime);
++	ret = msm_iommu_attach_unlocked(domain, dev);
++	if (!ret)
++		to_msm_priv(domain)->v500_gfx_bound = true;
++	up_write(&v500_gfx_lifetime);
++	return ret;
++}
++
++static void msm_iommu_detach_unlocked(struct iommu_domain *domain,
+ 				 struct device *dev)
+ {
+ 	struct msm_priv *priv = to_msm_priv(domain);
+@@ -470,6 +883,16 @@ static void msm_iommu_detach_dev(struct iommu_domain *domain,
+ 	spin_unlock_irqrestore(&msm_iommu_lock, flags);
+ }
+ 
++static void msm_iommu_detach_dev(struct iommu_domain *domain, struct device *dev)
++{
++	bool linked = to_msm_priv(domain)->v500_gfx_bound;
++	if (linked)
++		down_write(&v500_gfx_lifetime);
++	msm_iommu_detach_unlocked(domain, dev);
++	if (linked)
++		up_write(&v500_gfx_lifetime);
++}
++
+ static int msm_iommu_map(struct iommu_domain *domain, unsigned long iova,
+ 			 phys_addr_t pa, size_t len, int prot, gfp_t gfp)
+ {
+@@ -579,24 +1002,51 @@ static void print_ctx_regs(void __iomem *base, int ctx)
+ 	       GET_SCTLR(base, ctx), GET_ACTLR(base, ctx));
+ }
+ 
++/*
++ * ->of_xlate() is replayed from scratch every time the client device's probe
++ * is retried, so the stream IDs gathered by the previous attempt have to be
++ * dropped before the new set is collected. dev_iommu_priv lives in dev->iommu,
++ * which the IOMMU core frees whenever an attempt fails, so a NULL value marks
++ * the first ->of_xlate() call of a pass. The device itself is stored as the
++ * marker, its value is never used.
++ */
++static void start_of_xlate_pass(struct device *dev)
++{
++	struct msm_iommu_dev *iommu;
++	struct msm_iommu_ctx_dev *master;
++
++	if (dev_iommu_priv_get(dev))
++		return;
++
++	list_for_each_entry(iommu, &qcom_iommu_devices, dev_node)
++		list_for_each_entry(master, &iommu->ctx_list, list)
++			if (master->of_node == dev->of_node)
++				master->num_mids = 0;
++
++	dev_iommu_priv_set(dev, dev);
++}
++
+ static int insert_iommu_master(struct device *dev,
+ 				struct msm_iommu_dev **iommu,
+ 				struct of_phandle_args *spec)
+ {
+-	struct msm_iommu_ctx_dev *master = dev_iommu_priv_get(dev);
++	struct msm_iommu_ctx_dev *master;
+ 	int sid;
+ 
+-	if (list_empty(&(*iommu)->ctx_list)) {
+-		master = kzalloc(sizeof(*master), GFP_ATOMIC);
+-		if (!master) {
+-			dev_err(dev, "Failed to allocate iommu_master\n");
+-			return -ENOMEM;
+-		}
+-		master->of_node = dev->of_node;
+-		list_add(&master->list, &(*iommu)->ctx_list);
+-		dev_iommu_priv_set(dev, master);
++	/* A master describes one device on one IOMMU instance. */
++	list_for_each_entry(master, &(*iommu)->ctx_list, list)
++		if (master->of_node == dev->of_node)
++			goto add_sid;
++
++	master = kzalloc(sizeof(*master), GFP_ATOMIC);
++	if (!master) {
++		dev_err(dev, "Failed to allocate iommu_master\n");
++		return -ENOMEM;
+ 	}
++	master->of_node = dev->of_node;
++	list_add(&master->list, &(*iommu)->ctx_list);
+ 
++add_sid:
+ 	for (sid = 0; sid < master->num_mids; sid++)
+ 		if (master->mids[sid] == spec->args[0]) {
+ 			dev_warn(dev, "Stream ID 0x%x repeated; ignoring\n",
+@@ -604,11 +1054,14 @@ static int insert_iommu_master(struct device *dev,
+ 			return 0;
+ 		}
+ 
++	if (master->num_mids >= ARRAY_SIZE(master->mids))
++		return -ENOSPC;
++
+ 	master->mids[master->num_mids++] = spec->args[0];
+ 	return 0;
+ }
+ 
+-static int qcom_iommu_of_xlate(struct device *dev,
++static int qcom_iommu_xlate_unlocked(struct device *dev,
+ 			       struct of_phandle_args *spec)
+ {
+ 	struct msm_iommu_dev *iommu = NULL, *iter;
+@@ -628,6 +1081,8 @@ static int qcom_iommu_of_xlate(struct device *dev,
+ 		goto fail;
+ 	}
+ 
++	start_of_xlate_pass(dev);
++
+ 	ret = insert_iommu_master(dev, &iommu, spec);
+ fail:
+ 	spin_unlock_irqrestore(&msm_iommu_lock, flags);
+@@ -635,6 +1090,17 @@ static int qcom_iommu_of_xlate(struct device *dev,
+ 	return ret;
+ }
+ 
++static int qcom_iommu_of_xlate(struct device *dev, struct of_phandle_args *spec)
++{
++	int ret;
++	if (!of_property_read_bool(dev->of_node, "lge,v500-active-gfx-sleep"))
++		return qcom_iommu_xlate_unlocked(dev, spec);
++	down_write(&v500_gfx_lifetime);
++	ret = qcom_iommu_xlate_unlocked(dev, spec);
++	up_write(&v500_gfx_lifetime);
++	return ret;
++}
++
+ irqreturn_t msm_iommu_fault_handler(int irq, void *dev_id)
+ {
+ 	struct msm_iommu_dev *iommu = dev_id;
+@@ -658,6 +1124,8 @@ irqreturn_t msm_iommu_fault_handler(int irq, void *dev_id)
+ 	for (i = 0; i < iommu->ncb; i++) {
+ 		fsr = GET_FSR(iommu->base, i);
+ 		if (fsr) {
++			if (iommu->v500_guard)
++				iommu->v500_context_fault = true;
+ 			pr_err("Fault occurred in context %d.\n", i);
+ 			pr_err("Interesting registers:\n");
+ 			print_ctx_regs(iommu->base, i);
+@@ -694,6 +1162,13 @@ static struct iommu_ops msm_iommu_ops = {
+ 	}
+ };
+ 
++static void v500_free_guard(void *data)
++{
++	struct msm_priv *empty = data;
++
++	free_io_pgtable_ops(empty->iop);
++}
++
+ static int msm_iommu_probe(struct platform_device *pdev)
+ {
+ 	struct resource *r;
+@@ -737,9 +1212,37 @@ static int msm_iommu_probe(struct platform_device *pdev)
+ 		ret = dev_err_probe(iommu->dev, PTR_ERR(iommu->base), "could not get iommu base\n");
+ 		goto fail;
+ 	}
++	if (of_machine_is_compatible("lg,v500") && !IS_ENABLED(CONFIG_OF_DYNAMIC) &&
++	    of_property_read_bool(iommu->dev->of_node, "lge,v500-active-gfx-sleep")) {
++		if (r->start == 0x07c00000)
++			iommu->v500_port = 1;
++		else if (r->start == 0x07d00000)
++			iommu->v500_port = 2;
++	}
+ 	ioaddr = r->start;
+ 
+-	iommu->irq = platform_get_irq(pdev, 0);
++	if (of_property_read_bool(iommu->dev->of_node, "lge,v500-lg-gfx-contexts")) {
++		if (!iommu->v500_port || resource_size(r) != SZ_1M) {
++			ret = -EINVAL;
++			goto fail;
++		}
++		iommu->v500_guard = devm_kzalloc(iommu->dev,
++						 sizeof(*iommu->v500_guard), GFP_KERNEL);
++		if (!iommu->v500_guard) {
++			ret = -ENOMEM;
++			goto fail;
++		}
++		INIT_LIST_HEAD(&iommu->v500_guard->list_attached);
++		ret = msm_iommu_domain_config(iommu->v500_guard, iommu);
++		if (ret)
++			goto fail;
++		ret = devm_add_action_or_reset(iommu->dev, v500_free_guard,
++					      iommu->v500_guard);
++		if (ret)
++			goto fail;
++		set_bit(1, iommu->context_map);
++	}
++	iommu->irq = platform_get_irq(pdev, iommu->v500_guard ? 1 : 0);
+ 	if (iommu->irq < 0) {
+ 		ret = -ENODEV;
+ 		goto fail;
+@@ -751,6 +1254,10 @@ static int msm_iommu_probe(struct platform_device *pdev)
+ 		goto fail;
+ 	}
+ 	iommu->ncb = val;
++	if (iommu->v500_guard && val != 3) {
++		ret = -EINVAL;
++		goto fail;
++	}
+ 
+ 	msm_iommu_reset(iommu->base, iommu->ncb);
+ 	SET_M(iommu->base, 0, 1);
+@@ -769,7 +1276,7 @@ static int msm_iommu_probe(struct platform_device *pdev)
+ 
+ 	ret = devm_request_threaded_irq(iommu->dev, iommu->irq, NULL,
+ 					msm_iommu_fault_handler,
+-					IRQF_ONESHOT | IRQF_SHARED,
++					IRQF_ONESHOT | (iommu->v500_port ? 0 : IRQF_SHARED),
+ 					"msm_iommu_secure_irpt_handler",
+ 					iommu);
+ 	if (ret) {
+diff --git a/drivers/iommu/msm_iommu.h b/drivers/iommu/msm_iommu.h
+index ddae37809eef9a2a71ba00bbfc770fa867b524b7..a1a7958d61b6b1320f9cca2dbc1df4833505f56c 100644
+--- a/drivers/iommu/msm_iommu.h
++++ b/drivers/iommu/msm_iommu.h
+@@ -55,6 +55,10 @@ struct msm_iommu_dev {
+ 	struct list_head dev_node;
+ 	struct list_head dom_node;
+ 	struct list_head ctx_list;
++	int v500_port, v500_users;
++	bool v500_blocked;
++	struct msm_priv *v500_guard;
++	bool v500_context_fault;
+ 	DECLARE_BITMAP(context_map, IOMMU_MAX_CBS);
+ 
+ 	struct iommu_device iommu;
+diff --git a/include/drm/drm_bridge.h b/include/drm/drm_bridge.h
+index 96682fc46dfdb276260479a8472b68c024bb259b..3fea8c3aad91531ce7e711257a3b5502428cf9c7 100644
+--- a/include/drm/drm_bridge.h
++++ b/include/drm/drm_bridge.h
+@@ -731,6 +731,8 @@ enum drm_bridge_ops {
+  * struct drm_bridge - central DRM bridge control structure
+  */
+ struct drm_bridge {
++	/** @pre_enable_prev_first: Enable the previous bridge before this one. */
++	bool pre_enable_prev_first;
+ 	/** @base: inherit from &drm_private_object */
+ 	struct drm_private_obj base;
+ 	/** @dev: DRM device this bridge belongs to */
+diff --git a/include/drm/drm_panel.h b/include/drm/drm_panel.h
+index 994bfcdd84c559f88d57496b1117490ec9f3b31e..b3a9c188aa6da1eecc85fbecf87fe4bbd42a72a1 100644
+--- a/include/drm/drm_panel.h
++++ b/include/drm/drm_panel.h
+@@ -148,6 +148,8 @@ struct drm_panel_funcs {
+  * struct drm_panel - DRM panel object
+  */
+ struct drm_panel {
++	/** @prepare_prev_first: Power the upstream DSI host before preparing this panel. */
++	bool prepare_prev_first;
+ 	/**
+ 	 * @dev:
+ 	 *
