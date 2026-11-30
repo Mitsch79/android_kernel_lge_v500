@@ -4,3 +4,4 @@
 04-arm-android-bpf.patch
 05-awifi-board-and-config.patch
 06-awifi-offline-charger.patch
+07-awifi-charger-saw-feedback.patch
