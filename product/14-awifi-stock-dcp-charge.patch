@@ -1,0 +1,348 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index 763e5c2..af836ef 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -43,6 +43,11 @@
+ #define BOOT_SAG_MIN_UV 3500000
+ #define POLL_MS 2000
+ #define USB_COLLAPSE_UV 4520000 /* AWIFI adaptive input threshold */
++#define DCP_POLL_MS 1000
++#define DCP_SETTLE_MS 100
++#define DCP_MIN_MA 500
++#define DCP_OFFMODE_MAX_MA 1300
++#define DCP_NORMAL_MAX_MA 1500
+ #define PM8921_USBIN_OV 14
+ #define PM8921_USBIN_VALID 15
+ #define CHARGER_INPUT_SETTLE_MS 30000
+@@ -71,6 +76,8 @@ enum v500_offmode_gate {
+ 	OFFMODE_QUIET_WAIT, OFFMODE_READY,
+ };
+ 
++enum v500_dcp_phase { DCP_IDLE, DCP_POLL, DCP_SETTLE };
++
+ struct v500_reading {
+ 	enum v500_charge_end charge_end;
+ 	enum v500_offmode_gate offmode_gate;
+@@ -79,6 +86,7 @@ struct v500_reading {
+ 	s64 cc_discharge_uah, sample_ms;
+ 	bool usbin_ov;
+ 	int usbin_uv;
++	unsigned long usbin_sampled;
+ 	int cell_limit_ua;
+ 	int board_temp;
+ 	bool board_valid;
+@@ -118,6 +126,11 @@ struct v500_battery {
+ 	unsigned long step_started;
+ 	int collapse_limit_ma;
+ 	unsigned long next_raise;
++	unsigned int dcp_epoch;
++	enum v500_dcp_phase dcp_phase;
++	unsigned long dcp_due;
++	int dcp_peak_ma;
++	bool dcp_sag;
+ 	bool usb_trim_table1;
+ 	u16 last_ocv;
+ 	bool active, stopped, voltage_fault, test_cdp_1500;
+@@ -135,12 +148,15 @@ static DEFINE_SPINLOCK(budget_lock);
+ static struct v500_battery *controller;
+ static unsigned int budget_ma;
+ static enum power_supply_usb_type detected_source;
++static unsigned int detected_dcp_epoch;
+ 
+ void v500_usb_set_source(enum power_supply_usb_type source)
+ {
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&budget_lock, flags);
++	if (source == POWER_SUPPLY_USB_TYPE_DCP && detected_source != source)
++		detected_dcp_epoch++;
+ 	WRITE_ONCE(detected_source, source);
+ 	if (controller && !controller->stopped)
+ 		mod_delayed_work(system_wq, &controller->work, 0);
+@@ -193,6 +209,7 @@ static int inhibit(struct v500_battery *b)
+ 	b->full_input_ma = 0;
+ 	b->auto_charging = false;
+ 	b->usb_suspended = true;
++	b->dcp_phase = DCP_IDLE;
+ 	b->taper_count = 0;
+ 	b->next_taper_check = jiffies + msecs_to_jiffies(10000);
+ 	return checked_bits(b->map, CHG_CTRL3, AUTO_CHARGE | USB_SUSPEND, USB_SUSPEND);
+@@ -233,6 +250,15 @@ static const struct v500_usb_step {
+ 	{ 1500, 7, 16, 6 },
+ };
+ 
++static int usb_step_index(int ma)
++{
++	int i = ARRAY_SIZE(usb_steps) - 1;
++
++	while (i && usb_steps[i].ma > ma)
++		i--;
++	return i;
++}
++
+ static int read_vreg_level(struct v500_battery *b)
+ {
+ 	bool level;
+@@ -300,7 +326,8 @@ static int program_usb_step(struct v500_battery *b, const struct v500_usb_step *
+ 			 b->usb_session, ktime_get_boottime_ns(), source, step->ma);
+ 	dev_info(b->dev, "USB input limit read back: %d mA (USBIN before change %d uV)\n",
+ 		 step->ma, usbin_uv);
+-	schedule_delayed_work(&b->work, msecs_to_jiffies(100));
++	if (source != POWER_SUPPLY_USB_TYPE_DCP || !b->bl_t10)
++		schedule_delayed_work(&b->work, msecs_to_jiffies(100));
+ 	return 0;
+ }
+ 
+@@ -308,11 +335,9 @@ static int stock_usb_draw(struct v500_battery *b, struct v500_reading *r,
+ 			  enum power_supply_usb_type source, unsigned int ma)
+ {
+ 	bool suspend = ma <= 2;
+-	unsigned int i = ARRAY_SIZE(usb_steps) - 1;
++	int i = usb_step_index(ma);
+ 	int ret;
+ 
+-	while (i && usb_steps[i].ma > ma)
+-		i--;
+ 	if (b->programmed_ma == usb_steps[i].ma && b->usb_suspended == suspend &&
+ 	    b->step_source == source) {
+ 		r->limit_ua = suspend ? 0 : b->programmed_ma * 1000;
+@@ -390,6 +415,115 @@ static int set_input_limit(struct v500_battery *b, int ma, int usbin_uv,
+ 	return program_usb_step(b, step, usbin_uv, source, false);
+ }
+ 
++static int stock_dcp_step(struct v500_battery *b, const struct v500_reading *r,
++			  int i, int mode_cap_ma, const char *reason)
++{
++	int ret;
++
++	ret = program_usb_step(b, &usb_steps[i], r->usbin_uv, POWER_SUPPLY_USB_TYPE_DCP, true);
++	if (!ret)
++		dev_info(b->dev,
++			 "V500 stock DCP: %s session=%u cap_ma=%d input_ma=%d code=%u auto=%d usbin_before_uv=%d\n",
++			 reason, b->dcp_epoch, mode_cap_ma, b->programmed_ma,
++			 usb_steps[i].coarse, b->auto_charging, r->usbin_uv);
++	return ret;
++}
++
++static void stock_dcp_sample(struct v500_battery *b, const struct v500_reading *r,
++			     int mode_cap_ma, const char *phase)
++{
++	dev_info(b->dev,
++		 "V500 stock DCP: %s session=%u cap_ma=%d input_ma=%d auto=%d fast=%d trickle=%d usbin_uv=%d cell_ua=%d\n",
++		 phase, b->dcp_epoch, mode_cap_ma, b->programmed_ma, b->auto_charging,
++		 r->lines[FAST], r->lines[TRICKLE], r->usbin_uv, r->ua);
++}
++
++static int stock_dcp_draw(struct v500_battery *b, const struct v500_reading *r,
++			  int ma, int mode_cap_ma)
++{
++	bool charging = b->auto_charging && !b->charge_complete &&
++			(r->lines[FAST] || r->lines[TRICKLE]);
++	int i = usb_step_index(b->programmed_ma);
++	int cap = usb_step_index(ma);
++	int first = usb_step_index(DCP_MIN_MA);
++	bool settled = b->dcp_phase == DCP_SETTLE;
++	int ret;
++
++	if (!b->usbin)
++		return -ENODATA;
++
++	/* Qualify the loaded input at 100 mA before the adaptive ladder. */
++	if (b->programmed_ma < DCP_MIN_MA) {
++		b->dcp_phase = DCP_IDLE;
++		if (!b->programmed_ma)
++			return stock_dcp_step(b, r, 0, mode_cap_ma, "qualify");
++		if (cap < first || r->usbin_uv < USB_COLLAPSE_UV ||
++		    !time_after_eq(r->usbin_sampled, b->next_raise))
++			return 0;
++		return stock_dcp_step(b, r, first, mode_cap_ma, "start");
++	}
++
++	/* The board and charge-end caps are independent of adaptive search. */
++	if (i > cap) {
++		ret = stock_dcp_step(b, r, cap, mode_cap_ma, "limit");
++		if (!ret) {
++			b->dcp_phase = DCP_SETTLE;
++			b->dcp_due = b->step_started + msecs_to_jiffies(DCP_SETTLE_MS);
++		}
++		return ret;
++	}
++	if (b->dcp_phase == DCP_IDLE) {
++		if (!charging && !b->full_input_ma)
++			return 0;
++		b->dcp_phase = DCP_POLL;
++		b->dcp_due = jiffies + msecs_to_jiffies(2 * DCP_POLL_MS);
++		if (charging)
++			stock_dcp_sample(b, r, mode_cap_ma, "active");
++		return 0;
++	}
++	if (!time_after_eq(r->usbin_sampled, b->dcp_due))
++		return 0;
++	if (!charging && !b->full_input_ma && !settled) {
++		b->dcp_phase = DCP_IDLE;
++		return 0;
++	}
++
++	/* AWIFI writes the next trim/code first, then waits for a new ADC
++	 * conversion under load. A prior or early sample cannot decide sag.
++	 */
++	if (!settled && !b->dcp_sag && charging && !b->board_level &&
++	    b->dcp_peak_ma != mode_cap_ma && i < cap) {
++		ret = stock_dcp_step(b, r, i + 1, mode_cap_ma, "raise");
++		if (ret)
++			return ret;
++		b->dcp_phase = DCP_SETTLE;
++		b->dcp_due = b->step_started + msecs_to_jiffies(DCP_SETTLE_MS);
++		return 0;
++	}
++
++	b->dcp_phase = DCP_POLL;
++	b->dcp_due = jiffies + msecs_to_jiffies(DCP_POLL_MS);
++	if (r->usbin_uv < USB_COLLAPSE_UV) {
++		if (!b->dcp_sag || i > first)
++			stock_dcp_sample(b, r, mode_cap_ma, "sag");
++		b->dcp_sag = true;
++		if (i > first)
++			return stock_dcp_step(b, r, i - 1, mode_cap_ma, "lower");
++		return 0;
++	}
++	if (settled)
++		stock_dcp_sample(b, r, mode_cap_ma, "settled");
++	else if (!b->dcp_sag && charging && b->programmed_ma == mode_cap_ma &&
++		 b->dcp_peak_ma != mode_cap_ma) {
++		/* A different ceiling is valid only after the actual boot-mode
++		 * handoff. A measured sag remains sticky across that handoff.
++		 */
++		b->dcp_peak_ma = mode_cap_ma;
++		stock_dcp_sample(b, r, mode_cap_ma, "ceiling");
++	}
++	return 0;
++}
++
+ static int force_charger_clock(struct v500_battery *b)
+ {
+ 	/* LG votes for TCXO D0 before switching the charger register clock. */
+@@ -738,6 +872,7 @@ static int sample_pack(struct v500_battery *b, struct v500_reading *r)
+ 	if (r->uv < 2500000 || r->uv > 4500000)
+ 		return -ERANGE;
+ 	if (r->lines[USB] && b->usbin) {
++		r->usbin_sampled = jiffies;
+ 		ret = iio_read_channel_processed(b->usbin, &r->usbin_uv);
+ 		if (ret < 0)
+ 			return ret;
+@@ -865,18 +1000,32 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 	static const int release[] = { 400, 450, 480, 580 };
+ 	static const int input_ma[] = { 1500, 1300, 1100, 900, 500 };
+ 	static const int cell_ma[] = { 1975, 1075, 675, 575, 325 };
+-	enum power_supply_usb_type source = READ_ONCE(detected_source);
+-	unsigned int gadget_ma = READ_ONCE(budget_ma);
+-	unsigned int ma = gadget_ma;
++	enum power_supply_usb_type source;
+ 	enum v500_charge_end was_complete = b->charge_complete;
+ 	bool charger_boot = v500_charger_active();
+-	bool stock_usb = !charger_boot && source != POWER_SUPPLY_USB_TYPE_DCP;
+-	bool charger_input_start = b->bl_t10 && charger_boot &&
+-		source == POWER_SUPPLY_USB_TYPE_DCP && !b->auto_charging;
+-	unsigned int request_ma;
++	bool stock_usb, stock_dcp, new_dcp;
++	unsigned int epoch, gadget_ma, ma, request_ma;
++	unsigned long flags;
++	int dcp_cap_ma = charger_boot ? DCP_OFFMODE_MAX_MA : DCP_NORMAL_MAX_MA;
+ 	int previous_limit = b->programmed_ma;
+ 	int ret;
+ 
++	spin_lock_irqsave(&budget_lock, flags);
++	source = detected_source;
++	epoch = detected_dcp_epoch;
++	gadget_ma = budget_ma;
++	spin_unlock_irqrestore(&budget_lock, flags);
++	ma = gadget_ma;
++	stock_usb = !charger_boot && source != POWER_SUPPLY_USB_TYPE_DCP;
++	stock_dcp = b->bl_t10 && source == POWER_SUPPLY_USB_TYPE_DCP;
++	new_dcp = stock_dcp && b->dcp_epoch != epoch;
++	if (!r->lines[USB] || !stock_dcp || new_dcp) {
++		b->dcp_phase = DCP_IDLE;
++		b->dcp_sag = false;
++		b->dcp_peak_ma = 0;
++	}
++	b->dcp_epoch = epoch;
++
+ 	if (b->buck_clock_probe == V500_BUCK_CLOCK_WAIT_USB && r->lines[USB])
+ 		b->buck_clock_probe = V500_BUCK_CLOCK_WAIT_DETACH;
+ 	else if (b->buck_clock_probe == V500_BUCK_CLOCK_WAIT_DETACH && !r->lines[USB])
+@@ -884,7 +1033,7 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 
+ 	/* A confirmed CDP has its own PHY grant. SDP uses the gadget budget. */
+ 	if (source == POWER_SUPPLY_USB_TYPE_DCP)
+-		ma = b->bl_t10 ? (charger_boot ? 1300 : 1500) : 500;
++		ma = stock_dcp ? dcp_cap_ma : DCP_MIN_MA;
+ 	else if (stock_usb && source == POWER_SUPPLY_USB_TYPE_CDP)
+ 		ma = 1500;
+ 	else if (source == POWER_SUPPLY_USB_TYPE_CDP && ma >= 500)
+@@ -991,7 +1140,8 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 	}
+ 	if (stock_usb)
+ 		return apply_stock_usb_budget(b, r, source, ma);
+-	if (source == POWER_SUPPLY_USB_TYPE_DCP && b->step_source != source && b->auto_charging) {
++	if ((stock_dcp && (new_dcp || b->step_source != source) && b->programmed_ma) ||
++	    (source == POWER_SUPPLY_USB_TYPE_DCP && b->step_source != source && b->auto_charging)) {
+ 		ret = inhibit(b);
+ 		if (ret)
+ 			return ret;
+@@ -1011,9 +1161,13 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 	request_ma = b->auto_charging ? ma : min(ma, 500U);
+ 	if (b->full_input_ma)
+ 		request_ma = min(ma, b->full_input_ma);
+-	if (charger_input_start && b->programmed_ma == 100 && !charger_input_ready(b, r))
++	if (stock_dcp && charger_boot && !b->auto_charging &&
++	    b->programmed_ma == 100 && !charger_input_ready(b, r))
+ 		request_ma = 100;
+-	ret = set_input_limit(b, request_ma, r->usbin_uv, source);
++	if (stock_dcp)
++		ret = stock_dcp_draw(b, r, request_ma, dcp_cap_ma);
++	else
++		ret = set_input_limit(b, request_ma, r->usbin_uv, source);
+ 	if (!ret && b->programmed_ma != previous_limit)
+ 		b->step_source = source;
+ 	if (!ret) {
+@@ -1024,13 +1178,17 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 		bool enable = b->auto_charging || time_after_eq(jiffies, b->next_raise);
+ 
+ 		enable = enable && !b->charge_complete &&
+-			 (!charger_input_start || b->programmed_ma >= 500);
++			 (!stock_dcp || b->programmed_ma >= DCP_MIN_MA);
+ 		ret = checked_bits(b->map, CHG_CTRL3, AUTO_CHARGE | USB_SUSPEND,
+ 				   enable ? AUTO_CHARGE : 0);
+ 		if (!ret)
+ 			b->usb_suspended = false;
+ 		if (!ret && enable != b->auto_charging) {
+ 			b->auto_charging = enable;
++			if (stock_dcp && enable) {
++				b->dcp_phase = DCP_POLL;
++				b->dcp_due = jiffies + msecs_to_jiffies(2 * DCP_POLL_MS);
++			}
+ 			dev_info(b->dev, "USB cell charging %s at %d mA input, USBIN %d uV\n",
+ 				 enable ? "enabled" : "disabled", b->programmed_ma, r->usbin_uv);
+ 		}
+@@ -1044,6 +1202,8 @@ static void sample_work(struct work_struct *work)
+ {
+ 	struct v500_battery *b = container_of(to_delayed_work(work), struct v500_battery, work);
+ 	struct v500_reading r = {};
++	unsigned long delay = msecs_to_jiffies(POLL_MS);
++	unsigned long now;
+ 	int ret;
+ 
+ 	if (v500_charger_active() && READ_ONCE(detected_source) != POWER_SUPPLY_USB_TYPE_DCP &&
+@@ -1082,7 +1242,11 @@ static void sample_work(struct work_struct *work)
+ 	mutex_unlock(&b->lock);
+ 	power_supply_changed(b->battery);
+ 	power_supply_changed(b->usb);
+-	schedule_delayed_work(&b->work, msecs_to_jiffies(POLL_MS));
++	if (b->dcp_phase != DCP_IDLE) {
++		now = jiffies;
++		delay = time_after(b->dcp_due, now) ? b->dcp_due - now : 1;
++	}
++	schedule_delayed_work(&b->work, delay);
+ }
+ 
+ static enum power_supply_property battery_props[] = {

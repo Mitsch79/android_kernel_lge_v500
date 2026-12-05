@@ -1,0 +1,329 @@
+--- a/drivers/usb/chipidea/ci.h
++++ b/drivers/usb/chipidea/ci.h
+@@ -246,6 +246,13 @@
+ 	int				vbus_active;
+ 	u32 v500_attach_generation;
+ 	bool v500_source_checked;
++	/* Charger source and SDP configuration are protected by lock. */
++	bool v500_usb_budget;
++	u8 v500_source;
++	bool v500_sdp_pending;
++	bool v500_sdp_configured;
++	bool v500_sdp_suspended;
++	unsigned int v500_sdp_ma;
+ 	struct mutex v500_source_lock;
+ 	struct ulpi			*ulpi;
+ 	struct ulpi_ops 		ulpi_ops;
+--- a/drivers/usb/chipidea/udc.c
++++ b/drivers/usb/chipidea/udc.c
+@@ -866,6 +866,44 @@
+ 	return 0;
+ }
+ 
++/* The identified CDP/DCP source is valid for this physical VBUS attachment.
++ * A Gadget event only changes the budget for a data port.
++ */
++static bool ci_v500_gadget_budget(const struct ci_hdrc *ci)
++{
++	return ci->v500_usb_budget &&
++	       ci->v500_source != POWER_SUPPLY_USB_TYPE_CDP &&
++	       ci->v500_source != POWER_SUPPLY_USB_TYPE_DCP;
++}
++
++static void ci_v500_reset_sdp(struct ci_hdrc *ci)
++{
++	ci->v500_sdp_pending = false;
++	ci->v500_sdp_configured = false;
++	ci->v500_sdp_ma = 0;
++}
++
++static void ci_v500_revoke_gadget_budget(struct ci_hdrc *ci)
++{
++	if (!ci_v500_gadget_budget(ci))
++		return;
++
++	ci->v500_sdp_suspended = false;
++	ci_v500_reset_sdp(ci);
++	v500_usb_set_budget(0);
++}
++
++static void ci_v500_vbus_lost(struct ci_hdrc *ci)
++{
++	ci->v500_attach_generation++;
++	ci->v500_source_checked = false;
++	ci->v500_source = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	ci->v500_sdp_suspended = false;
++	ci_v500_reset_sdp(ci);
++	v500_usb_set_budget(0);
++	v500_usb_set_source(POWER_SUPPLY_USB_TYPE_UNKNOWN);
++}
++
+ /******************************************************************************
+  * ISR block
+  *****************************************************************************/
+@@ -882,6 +920,7 @@
+ 	int retval;
+ 	u32 intr;
+ 
++	ci_v500_revoke_gadget_budget(ci);
+ 	spin_unlock(&ci->lock);
+ 	if (ci->gadget.speed != USB_SPEED_UNKNOWN)
+ 		usb_gadget_udc_reset(&ci->gadget, ci->driver);
+@@ -906,6 +945,9 @@
+ done:
+ 	spin_lock(&ci->lock);
+ 
++	if (ci_v500_gadget_budget(ci) && ci->vbus_active && ci->driver)
++		v500_usb_set_budget(retval ? 0 : 100);
++
+ 	if (retval)
+ 		dev_err(ci->dev, "error: %i\n", retval);
+ }
+@@ -1113,6 +1155,7 @@
+ {
+ 	struct ci_hw_req *hwreq, *hwreqtemp;
+ 	struct ci_hw_ep *hweptemp = hwep;
++	struct ci_hdrc *ci = hwep->ci;
+ 	int retval = 0;
+ 
+ 	list_for_each_entry_safe(hwreq, hwreqtemp, &hwep->qh.queue,
+@@ -1120,6 +1163,19 @@
+ 		retval = _hardware_dequeue(hwep, hwreq);
+ 		if (retval < 0)
+ 			break;
++		/* A successful EP0 IN status stage commits the host's
++		 * SET_CONFIGURATION request and the descriptor's budget.
++		 */
++		if (hwep == ci->ep0in && ci->v500_sdp_pending &&
++		    !hwreq->req.length && !hwreq->req.status &&
++		    ci_v500_gadget_budget(ci) && ci->vbus_active &&
++		    ci->driver && !ci->v500_sdp_suspended) {
++			ci->v500_sdp_pending = false;
++			ci->v500_sdp_configured = true;
++			dev_info(ci->dev, "V500 SDP host configuration ACK: %u mA session=%u\n",
++				 ci->v500_sdp_ma, ci->v500_attach_generation);
++			v500_usb_set_budget(ci->v500_sdp_ma);
++		}
+ 		list_del_init(&hwreq->queue);
+ 		if (hwreq->req.complete != NULL) {
+ 			spin_unlock(hwep->lock);
+@@ -1174,6 +1230,17 @@
+ 
+ 	type = req.bRequestType;
+ 
++	/* A new setup cancels any unfinished status handshake. */
++	ci->v500_sdp_pending = false;
++	if (ci_v500_gadget_budget(ci) && ci->vbus_active &&
++	    req.bRequest == USB_REQ_SET_CONFIGURATION &&
++	    type == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE) &&
++	    !req.wIndex && !req.wLength && le16_to_cpu(req.wValue) <= U8_MAX) {
++		ci_v500_reset_sdp(ci);
++		v500_usb_set_budget(ci->v500_sdp_suspended ? 2 : 100);
++		ci->v500_sdp_pending = req.wValue != 0 && !ci->v500_sdp_suspended;
++	}
++
+ 	ci->ep0_dir = (type & USB_DIR_IN) ? TX : RX;
+ 
+ 	switch (req.bRequest) {
+@@ -1307,6 +1374,7 @@
+ 	}
+ 
+ 	if (err < 0) {
++		ci->v500_sdp_pending = false;
+ 		spin_unlock(&ci->lock);
+ 		if (_ep_set_halt(&hwep->ep, 1, false))
+ 			dev_err(ci->dev, "error: _ep_set_halt\n");
+@@ -1350,8 +1418,15 @@
+ 
+ 		/* Only handle setup packet below */
+ 		if (i == 0 &&
+-			hw_test_and_clear(ci, OP_ENDPTSETUPSTAT, BIT(0)))
++		    hw_test_and_clear(ci, OP_ENDPTSETUPSTAT, BIT(0))) {
++			/* The next SETUP can arrive in the same IRQ as the
++			 * previous EP0 IN status completion.
++			 */
++			if (ci->v500_sdp_pending &&
++			    hw_test_and_clear_complete(ci, ci->hw_ep_max / 2))
++				isr_tr_complete_low(ci->ep0in);
+ 			isr_setup_packet_handler(ci);
++		}
+ 	}
+ }
+ 
+@@ -1709,14 +1784,18 @@
+ 	if (unbound)
+ 		dev_info(ci->dev, "V500 BC1.2: probing before gadget bind\n");
+ 	source = v500_detect_source(ci);
+-	/* Allow the bound gadget to repeat an inconclusive probe. Only DCP
+-	 * can charge without a gadget power request.
++	/* Allow the bound gadget to repeat an inconclusive probe. CDP and
++	 * DCP use the BC1.2 result independently of Gadget power requests.
+ 	 */
+-	accept = !unbound || (source == POWER_SUPPLY_USB_TYPE_DCP &&
+-			      ci_v500_vbus_present(ci));
++	accept = !unbound || ((source == POWER_SUPPLY_USB_TYPE_DCP ||
++			      (source == POWER_SUPPLY_USB_TYPE_CDP && ci->v500_usb_budget)) &&
++			     ci_v500_vbus_present(ci));
++	if (source == POWER_SUPPLY_USB_TYPE_CDP && ci->v500_usb_budget)
++		accept = ci_v500_vbus_present(ci);
+ 	spin_lock_irq(&ci->lock);
+ 	if (ci->vbus_active && ci->v500_attach_generation == generation) {
+ 		if (accept) {
++			ci->v500_source = source;
+ 			v500_usb_set_source(source);
+ 			dev_info(ci->dev, "V500 USB source: %s\n",
+ 				 source == POWER_SUPPLY_USB_TYPE_DCP ? "BC1.2 DCP" :
+@@ -1755,6 +1834,9 @@
+ 
+ 		pm_runtime_get_sync(ci->dev);
+ 		mutex_lock(&ci->v500_source_lock);
++		spin_lock_irq(&ci->lock);
++		ci_v500_revoke_gadget_budget(ci);
++		spin_unlock_irq(&ci->lock);
+ 		ret = hw_device_reset(ci);
+ 		if (ret)
+ 			dev_err(ci->dev, "Gadget reset failed: %d\n", ret);
+@@ -1792,12 +1874,8 @@
+ 
+ 	spin_lock_irqsave(&ci->lock, flags);
+ 	ci->vbus_active = is_active;
+-	if (!is_active && of_property_read_bool(ci->dev->parent->of_node, "lge,v500-usb-budget")) {
+-		ci->v500_attach_generation++;
+-		ci->v500_source_checked = false;
+-		v500_usb_set_source(POWER_SUPPLY_USB_TYPE_UNKNOWN);
+-		v500_usb_set_budget(0);
+-	}
++	if (!is_active && ci->v500_usb_budget)
++		ci_v500_vbus_lost(ci);
+ 	spin_unlock_irqrestore(&ci->lock, flags);
+ 
+ 	if (ci->usb_phy)
+@@ -1853,8 +1931,28 @@
+ {
+ 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
+ 
+-	if (of_property_read_bool(ci->dev->parent->of_node, "lge,v500-usb-budget"))
+-		return v500_usb_set_budget(ma);
++	if (ci->v500_usb_budget) {
++		unsigned long flags;
++		int ret = 0;
++
++		spin_lock_irqsave(&ci->lock, flags);
++		if (ci_v500_gadget_budget(ci)) {
++			if (!ci->driver || !ci->vbus_active)
++				ma = 0;
++			ma = min(ma, 500U);
++			if (ci->v500_sdp_suspended)
++				ma = min(ma, 2U);
++			if (!ma)
++				ci_v500_reset_sdp(ci);
++			else if (ci->v500_sdp_pending)
++				ci->v500_sdp_ma = ma;
++			ma = min(ma, ci->v500_sdp_configured ?
++				     ci->v500_sdp_ma : 100U);
++			ret = v500_usb_set_budget(ma);
++		}
++		spin_unlock_irqrestore(&ci->lock, flags);
++		return ret;
++	}
+ 	if (ci->usb_phy)
+ 		return usb_phy_set_power(ci->usb_phy, ma);
+ 	return -ENOTSUPP;
+@@ -1879,6 +1977,7 @@
+ static int ci_udc_pullup(struct usb_gadget *_gadget, int is_on)
+ {
+ 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
++	unsigned long flags;
+ 
+ 	/*
+ 	 * Data+ pullup controlled by OTG state machine in OTG fsm mode;
+@@ -1890,8 +1989,12 @@
+ 	pm_runtime_get_sync(ci->dev);
+ 	if (is_on)
+ 		hw_write(ci, OP_USBCMD, USBCMD_RS, USBCMD_RS);
+-	else
++	else {
++		spin_lock_irqsave(&ci->lock, flags);
++		ci_v500_revoke_gadget_budget(ci);
+ 		hw_write(ci, OP_USBCMD, USBCMD_RS, 0);
++		spin_unlock_irqrestore(&ci->lock, flags);
++	}
+ 	pm_runtime_put_sync(ci->dev);
+ 
+ 	return 0;
+@@ -2081,6 +2184,7 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&ci->lock, flags);
++	ci_v500_revoke_gadget_budget(ci);
+ 	ci->driver = NULL;
+ 
+ 	if (ci->vbus_active) {
+@@ -2140,6 +2244,7 @@
+ 				usb_phy_set_event(ci->usb_phy,
+ 					USB_EVENT_ENUMERATED);
+ 			if (ci->suspended) {
++				ci->v500_sdp_suspended = false;
+ 				if (ci->driver->resume) {
+ 					spin_unlock(&ci->lock);
+ 					ci->driver->resume(&ci->gadget);
+@@ -2156,6 +2261,11 @@
+ 
+ 		if ((USBi_SLI & intr) && !(ci->suspended)) {
+ 			ci->suspended = 1;
++			if (ci_v500_gadget_budget(ci) && ci->vbus_active) {
++				ci->v500_sdp_suspended = true;
++				ci->v500_sdp_pending = false;
++				v500_usb_set_budget(2);
++			}
+ 			ci->resume_state = ci->gadget.state;
+ 			if (ci->gadget.speed != USB_SPEED_UNKNOWN &&
+ 			    ci->driver->suspend) {
+@@ -2223,6 +2333,8 @@
+ 
+ 	ci->gadget.ep0 = &ci->ep0in->ep;
+ 	mutex_init(&ci->v500_source_lock);
++	ci->v500_usb_budget =
++		of_property_read_bool(ci->dev->parent->of_node, "lge,v500-usb-budget");
+ 
+ 	retval = usb_add_gadget_udc(dev, &ci->gadget);
+ 	if (retval)
+@@ -2246,10 +2358,17 @@
+  */
+ void ci_hdrc_gadget_destroy(struct ci_hdrc *ci)
+ {
++	unsigned long flags;
++
+ 	if (!ci->roles[CI_ROLE_GADGET])
+ 		return;
+ 
+ 	usb_del_gadget_udc(&ci->gadget);
++	if (ci->v500_usb_budget) {
++		spin_lock_irqsave(&ci->lock, flags);
++		ci_v500_vbus_lost(ci);
++		spin_unlock_irqrestore(&ci->lock, flags);
++	}
+ 
+ 	destroy_eps(ci);
+ 
+@@ -2273,6 +2392,8 @@
+ 
+ static void udc_id_switch_for_host(struct ci_hdrc *ci)
+ {
++	unsigned long flags;
++
+ 	/*
+ 	 * host doesn't care B_SESSION_VALID event
+ 	 * so clear and disable BSV irq
+@@ -2280,7 +2401,11 @@
+ 	if (ci->is_otg)
+ 		hw_write_otgsc(ci, OTGSC_BSVIE | OTGSC_BSVIS, OTGSC_BSVIS);
+ 
++	spin_lock_irqsave(&ci->lock, flags);
+ 	ci->vbus_active = 0;
++	if (ci->v500_usb_budget)
++		ci_v500_vbus_lost(ci);
++	spin_unlock_irqrestore(&ci->lock, flags);
+ 
+ 	if (ci->platdata->pins_device && ci->platdata->pins_default)
+ 		pinctrl_select_state(ci->platdata->pctl,

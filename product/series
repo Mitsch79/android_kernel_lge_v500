@@ -8,3 +8,8 @@
 08-awifi-panel-pwm2.patch
 09-awifi-poweroff-haptic.patch
 10-awifi-poweroff-haptic-500ms.patch
+11-awifi-stock-usb-charge.patch
+12-awifi-stock-usb-policy.patch
+13-awifi-pm8921-vreg-mask.patch
+14-awifi-stock-dcp-charge.patch
+15-awifi-stock-dcp-retry.patch
