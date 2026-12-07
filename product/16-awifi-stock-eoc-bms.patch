@@ -1,0 +1,324 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index de07634..b393d4d 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -34,10 +34,19 @@
+ #define USB_LIMIT_REG 0x005
+ #define USB_LIMIT_MASK GENMASK(4, 2)
+ #define BMS_CTRL 0x224
++#define BMS_TEST1 0x237
++#define RESET_CC BIT(3)
+ #define LG_SHUTDOWN_SOC 0x107
+ #define HOLD_DATA BIT(1)
+ #define OUTPUT_SEL GENMASK(4, 2)
+ #define PACK_UAH 4600000
++#define STOCK_VDD_MAX_UV 4320000
++#define STOCK_VDD_SAFE_UV 4500000
++#define VBATDET_REG 0x213
++#define VBATDET_MASK 0x7f
++#define STOCK_VBATDET_START 0x7f /* 5780 mV; comparator, not VDD_MAX */
++#define STOCK_VBATDET_RESUME 0x33 /* 4260 mV, floor of 4320 - 50 mV */
++#define STOCK_RESUME_PERCENT 99
+ #define BOOT_RESISTANCE_MOHM (102 + 18) /* AWIFI pack and connector */
+ #define BOOT_SAG_CHECK_MOHM 180 /* Conservative bound from AWIFI load steps */
+ #define BOOT_SAG_MIN_UV 3500000
+@@ -113,11 +122,13 @@ struct v500_battery {
+ 	unsigned long charge_events;
+ 	unsigned long stamp;
+ 	int irq[IRQ_COUNT], gain_codes, ref_low, ref_high, error;
+-	int saved_percent, initial_offset_uah, ocv_base_uah;
++	int saved_percent, ocv_base_uah;
++	s64 initial_offset_uah;
+ 	int usb_trim_base, programmed_ma;
+ 	unsigned int full_input_ma;
+ 	bool auto_charging, gauge_initialized;
+ 	bool bl_t10, timer_fault;
++	bool vbatdet_raised, full_gauge_pending;
+ 	enum v500_charge_end charge_complete;
+ 	int vcp_irq, vbatdet_irq;
+ 	unsigned int taper_count;
+@@ -632,6 +643,17 @@ static int force_charger_clock(struct v500_battery *b)
+ 	return regmap_multi_reg_write(b->map, clock_setup, ARRAY_SIZE(clock_setup));
+ }
+ 
++static int stock_vbatdet(struct v500_battery *b, bool start)
++{
++	int ret;
++
++	ret = checked_bits(b->map, VBATDET_REG, VBATDET_MASK,
++			   start ? STOCK_VBATDET_START : STOCK_VBATDET_RESUME);
++	if (!ret)
++		b->vbatdet_raised = start;
++	return ret;
++}
++
+ static int start_pmic(struct v500_battery *b)
+ {
+ 	const unsigned int ibat_safe_ma = b->bl_t10 ? 1475 : 475;
+@@ -642,13 +664,9 @@ static int start_pmic(struct v500_battery *b)
+ 	const unsigned int tchg_max = b->bl_t10 ? (512 - 1) / 4 : (180 - 1) / 4;
+ 	const struct { u16 reg; u8 mask, value; } settings[] = {
+ 		{ 0x212, 0x07, 0x02 }, /* enable HW temperature check, AWIFI thresholds */
+-		/* The 4.32 V value comes from the V30b device profile.
+-		 * The FCC sample pack is labelled 4.3 V. Our test regulation
+-		 * target is 4.20 V; this register is the independent VDD_SAFE.
+-		 */
+-		{ 0x221, 0x7f, (4320 - 3240) / 20 },
+-		{ 0x220, 0xff, (4200 - 3240) / 20 }, /* regulation voltage */
+-		{ 0x213, 0x7f, (4140 - 3240) / 20 }, /* recharge threshold */
++		{ 0x221, 0x7f, ((b->bl_t10 ? STOCK_VDD_SAFE_UV : 4320000) - 3240000) / 20000 },
++		{ 0x220, 0xff, ((b->bl_t10 ? STOCK_VDD_MAX_UV : 4200000) - 3240000) / 20000 },
++		{ VBATDET_REG, VBATDET_MASK, b->bl_t10 ? STOCK_VBATDET_START : (4140 - 3240) / 20 },
+ 		{ 0x210, 0x3f, (ibat_safe_ma - 225) / 50 }, /* battery safety current */
+ 		{ 0x205, 0x3f, (475 - 225) / 50 }, /* fast-charge current */
+ 		{ 0x215, 0x0f, (200 - 50) / 10 }, /* termination current */
+@@ -684,9 +702,15 @@ static int start_pmic(struct v500_battery *b)
+ 		ret = checked_bits(b->map, 0x007, BIT(6), BIT(6));
+ 	for (i = 0; !ret && i < ARRAY_SIZE(settings); i++)
+ 		ret = checked_bits(b->map, settings[i].reg, settings[i].mask, settings[i].value);
+-	if (!ret && b->bl_t10)
+-		dev_info(b->dev, "charge registers verified: VDD_MAX=4200 mV VBATDET=4140 mV IBAT_SAFE=%u mA ITERM=200 mA TCHG_MAX=0x%02x\n",
+-			 ibat_safe_ma, tchg_max);
++	if (!ret && b->bl_t10) {
++		b->vbatdet_raised = true;
++		ret = checked_bits(b->map, 0x214, 0xff, 0xf9); /* VTRKL 2800 mV, VWEAK 3000 mV */
++		if (!ret)
++			ret = checked_bits(b->map, 0x211, 0x0f, 0x0a); /* ITRKL 150 mA */
++		if (!ret)
++			dev_info(b->dev, "BL-T10 charge registers verified: VDD_MAX=4320 mV VDD_SAFE=4500 mV VBATDET=5780 mV VIN_MIN=4400 mV IBAT_SAFE=%u mA ITERM=200 mA TCHG_MAX=0x%02x\n",
++				 ibat_safe_ma, tchg_max);
++	}
+ 	if (!ret)
+ 		ret = read_usb_trim(b);
+ 	return ret;
+@@ -793,6 +817,13 @@ static int boot_ocv_mv(const struct v500_reading *r, int resistance_mohm)
+ 		       1000000);
+ }
+ 
++static int gauge_capacity(int uah, bool charger_boot)
++{
++	int scale = charger_boot ? 103 : 104;
++
++	return min(100, DIV_ROUND_CLOSEST(uah, PACK_UAH / 100) * scale / 101);
++}
++
+ static int read_gauge(struct v500_battery *b, struct v500_reading *r)
+ {
+ 	u16 ocv, sense, hi, lo;
+@@ -882,20 +913,42 @@ static int read_gauge(struct v500_battery *b, struct v500_reading *r)
+ 	if (remaining < -PACK_UAH / 10 || remaining > PACK_UAH * 11 / 10)
+ 		return -ERANGE;
+ 	r->uah = clamp_t(s64, remaining, 0, PACK_UAH);
+-	/* Match the normal (non-charger-logo) LG Android display scale. */
+-	r->capacity = min(100, DIV_ROUND_CLOSEST(r->uah, PACK_UAH / 100) * 104 / 101);
++	r->capacity = gauge_capacity(r->uah, v500_charger_active());
+ 	if (first)
+ 		dev_info(b->dev, "first battery sample: %d%% %d uV %d uA %d uAh counter=%lld uAh\n",
+ 			 r->capacity, r->uv, r->ua, r->uah, cc_uah);
+ 	return 0;
+ }
+ 
+-/* PM8921 VBAT_OV tracks the programmed recharge threshold. The separate
+- * USBIN comparator and measured cell voltage are the voltage guards.
++static int anchor_full_gauge(struct v500_battery *b, struct v500_reading *r)
++{
++	int ret, release;
++
++	/* AWIFI anchors the current OCV epoch at VDD_MAX and resets CC. Read
++	 * the counter again after releasing the reset, as other readers may
++	 * rely on the raw counter value and its sample time.
++	 */
++	ret = checked_bits(b->map, BMS_TEST1, RESET_CC, RESET_CC);
++	if (!ret)
++		udelay(100);
++	release = checked_bits(b->map, BMS_TEST1, RESET_CC, 0);
++	if (ret || release)
++		return ret ?: release;
++
++	dev_info(b->dev, "BMS CC reset at PMIC full: OCV=%u old_cc=%lld uAh\n",
++		 r->ocv_code, r->cc_discharge_uah);
++	b->full_gauge_pending = false;
++	b->ocv_base_uah = PACK_UAH;
++	b->initial_offset_uah = 0;
++	return read_gauge(b, r);
++}
++
++/* PM8921 VBAT_OV tracks the programmed recharge threshold. BL-T10 uses
++ * the stock hardware VDD_SAFE and the independent USBIN_OV comparator.
+  */
+-static int pack_health(const struct v500_reading *r)
++static int pack_health(const struct v500_battery *b, const struct v500_reading *r)
+ {
+-	if (r->usbin_ov || r->uv >= 4320000)
++	if (r->usbin_ov || (!b->bl_t10 && r->uv >= 4320000))
+ 		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+ 	if (r->lines[CHARGER_HOT] || r->temp >= 420)
+ 		return POWER_SUPPLY_HEALTH_OVERHEAT;
+@@ -977,7 +1030,7 @@ static int sample_pack(struct v500_battery *b, struct v500_reading *r)
+ 	ret = read_gauge(b, r);
+ 	if (ret)
+ 		return ret;
+-	r->health = pack_health(r);
++	r->health = pack_health(b, r);
+ 	if (b->board_therm) {
+ 		ret = read_board_temp(b, &r->board_temp);
+ 		r->board_valid = !ret;
+@@ -987,6 +1040,13 @@ static int sample_pack(struct v500_battery *b, struct v500_reading *r)
+ 	return 0;
+ }
+ 
++static bool eoc_pack_healthy(const struct v500_battery *b,
++			     const struct v500_reading *r)
++{
++	return b->active && r->health == POWER_SUPPLY_HEALTH_GOOD &&
++	       r->board_valid && !b->timer_fault && !b->voltage_fault;
++}
++
+ /* The LG kernel disables the autonomous EOC FSM before a warm boot.
+  * Follow its PMIC-based taper checks as well as handling the real DONE IRQ.
+  */
+@@ -994,11 +1054,12 @@ static int check_taper(struct v500_battery *b, const struct v500_reading *r)
+ {
+ 	unsigned int loop, iterm, vmax;
+ 	int ret, target_uv, terminal_uv;
++	int discharge_ma = div_s64(-(s64)r->ua, 1000);
+ 
+-	if (!b->auto_charging || b->charge_complete || b->timer_fault || b->voltage_fault ||
+-	    !r->lines[USB] || !r->lines[FAST] || !r->lines[TEMP_OK] ||
+-	    !r->board_valid || r->health != POWER_SUPPLY_HEALTH_GOOD || r->vcp ||
+-	    r->vbatdet_low || r->ua < 0 || r->ua > 200000) {
++	if (!b->auto_charging || b->charge_complete || b->vbatdet_raised ||
++	    !eoc_pack_healthy(b, r) ||
++	    !r->lines[USB] || !r->lines[FAST] || !r->lines[TEMP_OK] || r->vcp ||
++	    r->vbatdet_low || discharge_ma > 0) {
+ 		b->taper_count = 0;
+ 		b->next_taper_check = jiffies + msecs_to_jiffies(10000);
+ 		return 0;
+@@ -1020,15 +1081,15 @@ static int check_taper(struct v500_battery *b, const struct v500_reading *r)
+ 	loop &= 0xf;
+ 	target_uv = 3240000 + (vmax & 0x7f) * 20000 + (vmax & BIT(7) ? 10000 : 0);
+ 	terminal_uv = r->uv - div_s64((s64)r->ua * 18, 1000);
+-	if ((loop && loop != BIT(3)) || r->ua > (50 + (iterm & 0xf) * 10) * 1000 ||
+-	    target_uv != 4200000 || terminal_uv < target_uv - 13000) {
++	/* AWIFI reads VDD_MAX but only uses the loop and current for EOC. */
++	if ((loop && loop != BIT(3)) || -discharge_ma > 50 + (iterm & 0xf) * 10) {
+ 		b->taper_count = 0;
+ 		return 0;
+ 	}
+ 	if (++b->taper_count == 3) {
+ 		b->charge_complete = EOC_TAPER;
+-		dev_info(b->dev, "charge end by PMIC taper: loop=%x terminal=%d uV net=%d uA iterm=%u mA\n",
+-			 loop, terminal_uv, r->ua, 50 + (iterm & 0xf) * 10);
++		dev_info(b->dev, "charge end by PMIC taper: loop=%x terminal=%d uV net=%d uA iterm=%u mA target=%d uV\n",
++			 loop, terminal_uv, r->ua, 50 + (iterm & 0xf) * 10, target_uv);
+ 	}
+ 	return 0;
+ }
+@@ -1040,10 +1101,6 @@ static bool charger_input_ready(struct v500_battery *b, struct v500_reading *r)
+ {
+ 	if (r->usbin_uv < USB_COLLAPSE_UV || r->usbin_uv > 5250000)
+ 		r->offmode_gate = OFFMODE_USB_VOLTAGE;
+-	else if (r->lines[VBAT_OV])
+-		r->offmode_gate = OFFMODE_VBAT_OV;
+-	else if (r->uv >= 4200000)
+-		r->offmode_gate = OFFMODE_CELL_VOLTAGE;
+ 	else if (r->ua < -CHARGER_INPUT_QUIET_UA)
+ 		r->offmode_gate = OFFMODE_CELL_DISCHARGE;
+ 	else if (r->ua > 0)
+@@ -1140,23 +1197,38 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 
+ 		if (!r->lines[USB]) {
+ 			b->timer_fault = false;
+-			b->charge_complete = EOC_NONE;
++			b->full_gauge_pending = false;
+ 		} else {
+ 			if (events & (BIT(FAILED) | BIT(ATC_FAILED)) ||
+ 			    r->lines[FAILED] || r->lines[ATC_FAILED])
+ 				b->timer_fault = true;
+-			if (b->auto_charging && (r->lines[DONE] || (events & BIT(DONE)))) {
+-				b->charge_complete = EOC_DONE;
+-				dev_info(b->dev, "charge end by PMIC DONE: level=%d event=%d\n",
+-					 r->lines[DONE], !!(events & BIT(DONE)));
+-			} else if (b->charge_complete && r->uv < 4140000 &&
+-				   r->vbatdet_low && !r->lines[DONE]) {
+-				b->charge_complete = EOC_NONE;
++			if (eoc_pack_healthy(b, r)) {
++				if (b->charge_complete) {
++					if (!b->full_gauge_pending && r->vbatdet_low) {
++						b->charge_complete = EOC_NONE;
++					} else if (!b->full_gauge_pending && !b->vbatdet_raised &&
++						   r->capacity <= STOCK_RESUME_PERCENT) {
++						ret = stock_vbatdet(b, true);
++						if (ret)
++							return ret;
++					}
++				} else if (b->auto_charging &&
++					   (r->lines[DONE] || (events & BIT(DONE)))) {
++					b->charge_complete = EOC_DONE;
++					dev_info(b->dev, "charge end by PMIC DONE: level=%d event=%d\n",
++						 r->lines[DONE], !!(events & BIT(DONE)));
++				}
+ 			}
+ 		}
+ 		ret = check_taper(b, r);
+ 		if (ret)
+ 			return ret;
++		if (!b->charge_complete && b->auto_charging && r->lines[FAST] &&
++		    b->vbatdet_raised && eoc_pack_healthy(b, r)) {
++			ret = stock_vbatdet(b, false);
++			if (ret)
++				return ret;
++		}
+ 		if (was_complete != b->charge_complete || was_fault != b->timer_fault)
+ 			dev_info(b->dev, "charge state: end=%d fault=%d events=%lx VBATDET_LOW=%d cell=%d uV\n",
+ 				 b->charge_complete, b->timer_fault, events, r->vbatdet_low, r->uv);
+@@ -1214,7 +1286,7 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 			 r->capacity, r->uv);
+ 	}
+ 	if (!b->active || (!stock_usb && (ma < 100 || !r->lines[USB])) ||
+-	    r->health != POWER_SUPPLY_HEALTH_GOOD || r->uv < 3200000)
++	    r->health != POWER_SUPPLY_HEALTH_GOOD || (!b->bl_t10 && r->uv < 3200000))
+ 		return inhibit(b);
+ 	if (b->bl_t10 && r->lines[USB]) {
+ 		int limit = cell_ma[b->board_level];
+@@ -1298,6 +1370,7 @@ static void sample_work(struct work_struct *work)
+ {
+ 	struct v500_battery *b = container_of(to_delayed_work(work), struct v500_battery, work);
+ 	struct v500_reading r = {};
++	enum v500_charge_end was_complete = b->charge_complete;
+ 	unsigned long delay = msecs_to_jiffies(POLL_MS);
+ 	unsigned long now;
+ 	int ret;
+@@ -1313,6 +1386,23 @@ static void sample_work(struct work_struct *work)
+ 		__pm_wakeup_event(b->charge_monitor, 3 * POLL_MS);
+ 	if (!ret)
+ 		ret = apply_budget(b, &r);
++	if (ret) {
++		b->charge_complete = was_complete;
++		if (ret == -ENODEV && b->gauge_initialized) {
++			/* A detached battery invalidates both retained baselines. */
++			b->charge_complete = EOC_NONE;
++			b->full_gauge_pending = false;
++			b->gauge_initialized = false;
++			b->saved_percent = -1;
++		}
++	} else if (!was_complete && b->charge_complete && !b->auto_charging) {
++		b->full_gauge_pending = true;
++	}
++	if (!ret && r.lines[USB] && b->full_gauge_pending && eoc_pack_healthy(b, &r)) {
++		ret = stock_vbatdet(b, false);
++		if (!ret)
++			ret = anchor_full_gauge(b, &r);
++	}
+ 	if (ret) {
+ 		if (inhibit(b))
+ 			dev_err_ratelimited(b->dev, "Cannot confirm charger inhibited\n");
+@@ -1332,7 +1422,7 @@ static void sample_work(struct work_struct *work)
+ 			 r.uv, r.temp, r.ua, r.limit_ua);
+ 	mutex_lock(&b->lock);
+ 	b->error = ret;
+-	r.charge_end = b->charge_complete;
++	r.charge_end = r.status == POWER_SUPPLY_STATUS_FULL ? b->charge_complete : EOC_NONE;
+ 	b->sample = r;
+ 	b->stamp = jiffies;
+ 	mutex_unlock(&b->lock);

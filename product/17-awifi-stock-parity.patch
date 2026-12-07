@@ -1,0 +1,1734 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index b393d4d70a596b0545c9f9a7fca941685123de1d..c540ffcd2493e511a787dd4ce560e3f0770f1893 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -20,28 +20,50 @@
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/v500-charger.h>
+ #include <linux/suspend.h>
+ #include <linux/workqueue.h>
+ #include "v500-battery-data.h"
++#include "v500-stock-bms.h"
+ 
+ #define CHG_BUCK_CLOCK 0x00d
+ #define CHG_CTRL 0x204
+ #define CHG_TEST 0x206
++#define CHG_CTRL2 0x212
++#define BAT_TEMP_DIS BIT(2)
+ #define CHG_CTRL3 0x216
+ #define USB_SUSPEND BIT(2)
+ #define AUTO_CHARGE BIT(7)
+ #define USB_LIMIT_REG 0x005
+ #define USB_LIMIT_MASK GENMASK(4, 2)
+ #define BMS_CTRL 0x224
++#define BMS_S1_DELAY 0x225
++#define BMS_OVERRIDE BIT(6)
++#define BMS_ENABLE_VBAT BIT(5)
++#define BMS_OVERRIDE_WAIT_MS 20
++#define BMS_DELAY_DEFAULT 0x0b
+ #define BMS_TEST1 0x237
+ #define RESET_CC BIT(3)
++#define LG_SHUTDOWN_IAVG 0x105
++#define LG_SHUTDOWN_IAVG_MASK GENMASK(3, 0)
++#define LG_SHUTDOWN_IAVG_BASE_MA 600
++#define LG_SHUTDOWN_IAVG_STEP_MA 50
++#define BMS_ALT_OUTPUT BIT(2)
++#define BMS_TOLERANCES 0x232
++#define BMS_IBAT_TOL GENMASK(3, 0)
++#define BMS_PON_CNTRL_6 0x018
++#define BMS_PON_WARM BIT(7)
++#define AWIFI_SMEM_SBL_BATTERY 136
+ #define LG_SHUTDOWN_SOC 0x107
+ #define HOLD_DATA BIT(1)
+ #define OUTPUT_SEL GENMASK(4, 2)
+ #define PACK_UAH 4600000
+ #define STOCK_VDD_MAX_UV 4320000
+ #define STOCK_VDD_SAFE_UV 4500000
++#define VDD_MAX_REG 0x220
++#define VDD_LOOP BIT(3)
++#define STOCK_RCONN_MOHM 18
+ #define VBATDET_REG 0x213
+ #define VBATDET_MASK 0x7f
+ #define STOCK_VBATDET_START 0x7f /* 5780 mV; comparator, not VDD_MAX */
+@@ -60,10 +82,15 @@
+ #define DCP_MIN_MA 500
+ #define DCP_OFFMODE_MAX_MA 1300
+ #define DCP_NORMAL_MAX_MA 1500
++#define STOCK_EOC_PERIOD_MS 10000
+ #define PM8921_USBIN_OV 14
+ #define PM8921_USBIN_VALID 15
++#define PM8921_BATFET 44
+ #define CHARGER_INPUT_SETTLE_MS 30000
+ #define CHARGER_INPUT_QUIET_UA 300000
++#define STOCK_TEMP_LOGO_MS 10000
++#define STOCK_TEMP_ANDROID_MS 30000
++#define STOCK_TEMP_REDUCED_MA 325
+ 
+ enum { USB, PRESENT, TEMP_OK, CHARGER_HOT, VBAT_OV, FAILED,
+        FAST, TRICKLE, DONE, ATC_FAILED, VREG_OV, IRQ_COUNT };
+@@ -90,6 +117,8 @@ enum v500_offmode_gate {
+ 
+ enum v500_dcp_phase { DCP_IDLE, DCP_POLL, DCP_SETTLE };
+ 
++enum v500_cell_thermal { STOCK_TEMP_NORMAL, STOCK_TEMP_REDUCED, STOCK_TEMP_STOP };
++
+ struct v500_reading {
+ 	enum v500_charge_end charge_end;
+ 	enum v500_offmode_gate offmode_gate;
+@@ -102,7 +131,12 @@ struct v500_reading {
+ 	int cell_limit_ua;
+ 	int board_temp;
+ 	bool board_valid;
++	bool thermal_restart;
+ 	bool vcp, vbatdet_low;
++	int bms_uv, bms_ua;
++	bool bms_vi_attempted, bms_vi_valid, bms_batfet;
++	bool bms_report_updated;
++	int fcc_uah;
+ 	int temp, uv, ua, uah, capacity, health, status, limit_ua, usb_type;
+ };
+ 
+@@ -119,19 +153,30 @@ struct v500_battery {
+ 	struct delayed_work work;
+ 	struct mutex lock;
+ 	struct v500_reading sample;
++	struct v500_stock_bms bms;
++	int sbl_battery_uv;
+ 	unsigned long charge_events;
+ 	unsigned long stamp;
+ 	int irq[IRQ_COUNT], gain_codes, ref_low, ref_high, error;
++	int bms_batfet_irq, bms_amux_trim;
++	int bms_ref_low_uv[2], bms_ref_high_uv, bms_usb_delta_uv;
++	unsigned long bms_calibrated;
++	int bms_calibrated_temp;
++	bool bms_ref_usb;
+ 	int saved_percent, ocv_base_uah;
+ 	s64 initial_offset_uah;
+ 	int usb_trim_base, programmed_ma;
+ 	unsigned int full_input_ma;
+ 	bool auto_charging, gauge_initialized;
+ 	bool bl_t10, timer_fault;
++	bool cell_thermal_sampled;
++	enum v500_cell_thermal cell_thermal;
++	unsigned long next_cell_thermal;
+ 	bool vbatdet_raised, full_gauge_pending;
+ 	enum v500_charge_end charge_complete;
+ 	int vcp_irq, vbatdet_irq;
+ 	unsigned int taper_count;
++	bool taper_scheduled;
+ 	unsigned long next_taper_check;
+ 	unsigned int board_level;
+ 	bool test_sdp_edge, test_cdp_edge;
+@@ -525,6 +570,8 @@ static int stock_dcp_draw(struct v500_battery *b, const struct v500_reading *r,
+ {
+ 	bool charging = b->auto_charging && !b->charge_complete &&
+ 			(r->lines[FAST] || r->lines[TRICKLE]);
++	bool input_only = b->full_input_ma || b->cell_thermal == STOCK_TEMP_STOP ||
++			  r->thermal_restart;
+ 	int i = usb_step_index(b->programmed_ma);
+ 	int cap = usb_step_index(ma);
+ 	int first = usb_step_index(DCP_MIN_MA);
+@@ -561,7 +608,7 @@ static int stock_dcp_draw(struct v500_battery *b, const struct v500_reading *r,
+ 	if (b->dcp_retry_ma && (!retry_eligible || r->usbin_uv < DCP_RETRY_USBIN_UV))
+ 		reset_dcp_retry(b, retry_eligible ? "hysteresis" : "ineligible", r->usbin_uv);
+ 	if (b->dcp_phase == DCP_IDLE) {
+-		if (!charging && !b->full_input_ma)
++		if (!charging && !input_only)
+ 			return 0;
+ 		b->dcp_phase = DCP_POLL;
+ 		b->dcp_due = jiffies + msecs_to_jiffies(2 * DCP_POLL_MS);
+@@ -571,7 +618,7 @@ static int stock_dcp_draw(struct v500_battery *b, const struct v500_reading *r,
+ 	}
+ 	if (!time_after_eq(r->usbin_sampled, b->dcp_due))
+ 		return 0;
+-	if (!charging && !b->full_input_ma && !settled) {
++	if (!charging && !input_only && !settled) {
+ 		b->dcp_phase = DCP_IDLE;
+ 		return 0;
+ 	}
+@@ -654,6 +701,36 @@ static int stock_vbatdet(struct v500_battery *b, bool start)
+ 	return ret;
+ }
+ 
++static void stock_read_shutdown_iavg(struct v500_battery *b)
++{
++	unsigned int stored = 0;
++
++	if (b->saved_percent < 0)
++		return;
++	if (regmap_read(b->map, LG_SHUTDOWN_IAVG, &stored))
++		stored = 0;
++	stored &= LG_SHUTDOWN_IAVG_MASK;
++	b->bms.shutdown_iavg_ma = LG_SHUTDOWN_IAVG_BASE_MA;
++	if (stored)
++		b->bms.shutdown_iavg_ma += LG_SHUTDOWN_IAVG_STEP_MA * (stored + 1);
++}
++
++static void stock_backup_soc_iavg(struct v500_battery *b,
++				 const struct v500_reading *r)
++{
++	unsigned int stored = 0;
++
++	if (b->bms.uuc_iavg_ma > LG_SHUTDOWN_IAVG_BASE_MA)
++		stored = (b->bms.uuc_iavg_ma - LG_SHUTDOWN_IAVG_BASE_MA) /
++			LG_SHUTDOWN_IAVG_STEP_MA;
++	if (regmap_update_bits(b->map, LG_SHUTDOWN_IAVG, LG_SHUTDOWN_IAVG_MASK,
++			       stored & LG_SHUTDOWN_IAVG_MASK))
++		dev_warn_ratelimited(b->dev, "Could not save BMS average current\n");
++	if (r->temp > 50 &&
++	    regmap_write(b->map, LG_SHUTDOWN_SOC, b->bms.persist_soc ?: 0xff))
++		dev_warn_ratelimited(b->dev, "Could not save BMS state of charge\n");
++}
++
+ static int start_pmic(struct v500_battery *b)
+ {
+ 	const unsigned int ibat_safe_ma = b->bl_t10 ? 1475 : 475;
+@@ -663,9 +740,9 @@ static int start_pmic(struct v500_battery *b)
+ 	 */
+ 	const unsigned int tchg_max = b->bl_t10 ? (512 - 1) / 4 : (180 - 1) / 4;
+ 	const struct { u16 reg; u8 mask, value; } settings[] = {
+-		{ 0x212, 0x07, 0x02 }, /* enable HW temperature check, AWIFI thresholds */
++		{ CHG_CTRL2, 0x07, b->bl_t10 ? BAT_TEMP_DIS | 0x02 : 0x02 },
+ 		{ 0x221, 0x7f, ((b->bl_t10 ? STOCK_VDD_SAFE_UV : 4320000) - 3240000) / 20000 },
+-		{ 0x220, 0xff, ((b->bl_t10 ? STOCK_VDD_MAX_UV : 4200000) - 3240000) / 20000 },
++		{ VDD_MAX_REG, 0xff, ((b->bl_t10 ? STOCK_VDD_MAX_UV : 4200000) - 3240000) / 20000 },
+ 		{ VBATDET_REG, VBATDET_MASK, b->bl_t10 ? STOCK_VBATDET_START : (4140 - 3240) / 20 },
+ 		{ 0x210, 0x3f, (ibat_safe_ma - 225) / 50 }, /* battery safety current */
+ 		{ 0x205, 0x3f, (475 - 225) / 50 }, /* fast-charge current */
+@@ -690,6 +767,8 @@ static int start_pmic(struct v500_battery *b)
+ 		else if (stored > 0 && stored <= 100)
+ 			b->saved_percent = stored;
+ 	}
++	if (!ret && b->bl_t10)
++		stock_read_shutdown_iavg(b);
+ 	if (!ret)
+ 		ret = checked_bits(b->map, CHG_CTRL, BIT(7), BIT(7));
+ 	if (!ret)
+@@ -721,7 +800,7 @@ static int start_pmic(struct v500_battery *b)
+  */
+ static int read_gain(struct v500_battery *b)
+ {
+-	unsigned int saved, v[4];
++	unsigned int saved, v[4], trim;
+ 	int i, ret, restore;
+ 
+ 	ret = regmap_read(b->map, 0x04f, &saved);
+@@ -730,6 +809,14 @@ static int read_gain(struct v500_battery *b)
+ 	ret = regmap_update_bits(b->map, 0x04f, 0x06, 0x06);
+ 	for (i = 0; !ret && i < ARRAY_SIZE(v); i++)
+ 		ret = regmap_read(b->map, 0x34a + i, &v[i]);
++	if (!ret && b->bl_t10) {
++		ret = regmap_read(b->map, 0x339, &trim); /* test program revision */
++		if (!ret && (trim & 0x0f) < 9) {
++			ret = regmap_read(b->map, 0x322, &trim); /* AMUX_TRIM_2 */
++			if (!ret)
++				b->bms_amux_trim = abs(0x49 - (int)trim);
++		}
++	}
+ 	restore = regmap_update_bits(b->map, 0x04f, 0x06, saved & 0x06);
+ 	if (ret || restore)
+ 		return ret ?: restore;
+@@ -811,6 +898,118 @@ static int read_word(struct v500_battery *b, unsigned int mux, u16 *word)
+ 	return ret;
+ }
+ 
++static int bms_xoadc_uv(unsigned int raw)
++{
++	return raw > 0x6000 ? (raw - 0x6000) * 97656 / 1000 : 0;
++}
++
++static int stock_bms_calibrate(struct v500_battery *b, const struct v500_reading *r)
++{
++	bool usb = r->lines[USB];
++	int low, high, delta, ret;
++
++	/* AWIFI recalibrates on a USB change, after 600 s or a >2 C swing. */
++	if (b->bms_ref_high_uv && usb == b->bms_ref_usb &&
++	    abs(r->temp - b->bms_calibrated_temp) <= 20 &&
++	    time_before(jiffies, b->bms_calibrated + msecs_to_jiffies(600000)))
++		return 0;
++	ret = iio_read_channel_raw(b->ref1250, &high);
++	if (ret < 0)
++		return ret;
++	ret = iio_read_channel_raw(b->ref625, &low);
++	if (ret < 0)
++		return ret;
++	high = bms_xoadc_uv(high);
++	low = bms_xoadc_uv(low);
++	if (!low || high <= low)
++		return -ERANGE;
++
++	b->bms_ref_high_uv = high;
++	b->bms_ref_low_uv[usb] = low;
++	b->bms_ref_usb = usb;
++	b->bms_calibrated = jiffies;
++	b->bms_calibrated_temp = r->temp;
++	if (b->bms_ref_low_uv[0] && b->bms_ref_low_uv[1]) {
++		delta = b->bms_ref_low_uv[1] - b->bms_ref_low_uv[0];
++		if (delta > 1000)
++			b->bms_usb_delta_uv = delta;
++	}
++	return 0;
++}
++
++static int stock_bms_vbat_uv(struct v500_battery *b, u16 raw)
++{
++	int uv = bms_xoadc_uv(raw);
++	int low = b->bms_ref_low_uv[b->bms_ref_usb];
++	int delta = b->bms_ref_usb ? b->bms_usb_delta_uv : 0;
++	int span = b->bms_ref_high_uv - low - delta;
++
++	if (uv && span > 0)
++		uv = 625000 + delta + div_s64((s64)(uv - low - delta) * 625000, span);
++
++	return div_s64((s64)uv * 3000000, 1000000 + 410 * b->bms_amux_trim);
++}
++
++static int stock_bms_cell_ua(struct v500_battery *b, s16 raw)
++{
++	int uv = div_s64((s64)raw * 542535, 100000);
++	int gain_uv = div_s64(b->gain_codes * 542535LL, 100000);
++
++	/* Stock reports discharge positive. The 6.1 battery ABI is opposite. */
++	return -div_s64((s64)uv * 25000, gain_uv) * 100;
++}
++
++static int read_bms_vi(struct v500_battery *b, struct v500_reading *r)
++{
++	const u8 override = BMS_OVERRIDE | BMS_ENABLE_VBAT;
++	u16 sense, vbat;
++	int ret, cleanup, delay;
++
++	r->bms_vi_attempted = true;
++	r->bms_vi_valid = false;
++	ret = irq_get_irqchip_state(b->bms_batfet_irq, IRQCHIP_STATE_LINE_LEVEL, &r->bms_batfet);
++	if (ret)
++		return -EAGAIN;
++	if (r->bms_batfet) {
++		ret = stock_bms_calibrate(b, r);
++		if (ret)
++			return -EAGAIN;
++		ret = checked_bits(b->map, BMS_S1_DELAY, 0xff, 0);
++		if (!ret)
++			ret = checked_bits(b->map, BMS_CTRL, override, override);
++		if (!ret)
++			msleep(BMS_OVERRIDE_WAIT_MS);
++	} else {
++		/* Stock uses a separate VBAT ADC when the BATFET is open. */
++		ret = iio_read_channel_processed(b->vbat, &r->bms_uv);
++		if (ret < 0)
++			return -EAGAIN;
++		ret = 0;
++	}
++	if (!ret)
++		ret = checked_bits(b->map, BMS_CTRL, HOLD_DATA, HOLD_DATA);
++	if (!ret)
++		ret = read_word(b, 6, &sense); /* VSENSE_AVG */
++	if (!ret && r->bms_batfet)
++		ret = read_word(b, 7, &vbat); /* VBATT_AVG */
++	cleanup = checked_bits(b->map, BMS_CTRL, HOLD_DATA | override, 0);
++	delay = r->bms_batfet ?
++		checked_bits(b->map, BMS_S1_DELAY, 0xff, BMS_DELAY_DEFAULT) : 0;
++	/* A missing pair is retryable. An unknown PMIC mode is not safe to use. */
++	if (cleanup || delay)
++		return -EIO;
++	if (ret)
++		return -EAGAIN;
++
++	if (r->bms_batfet)
++		r->bms_uv = stock_bms_vbat_uv(b, vbat);
++	if (r->bms_uv < 2500000 || r->bms_uv > 4500000)
++		return -EAGAIN;
++	r->bms_ua = stock_bms_cell_ua(b, sense);
++	r->bms_vi_valid = true;
++	return 0;
++}
++
+ static int boot_ocv_mv(const struct v500_reading *r, int resistance_mohm)
+ {
+ 	return div_s64((s64)r->uv * 1000 - (s64)r->ua * resistance_mohm,
+@@ -824,10 +1023,199 @@ static int gauge_capacity(int uah, bool charger_boot)
+ 	return min(100, DIV_ROUND_CLOSEST(uah, PACK_UAH / 100) * scale / 101);
+ }
+ 
++static int read_captured_fsm(struct v500_battery *b);
++
++static int v500_sbl_battery_uv(void)
++{
++	const __le32 *entry;
++	size_t size;
++	unsigned int mv;
++
++	/* SMEM_ID_VENDOR2 in both AWIFI Stock binaries. The high half is a
++	 * boot-loader status word and is not part of the voltage.
++	 */
++	entry = qcom_smem_get(QCOM_SMEM_HOST_ANY, AWIFI_SMEM_SBL_BATTERY, &size);
++	if (IS_ERR(entry) || size < sizeof(*entry))
++		return 0;
++	mv = le32_to_cpu(READ_ONCE(*entry)) & 0xffff;
++	return mv >= 2500 && mv <= 4500 ? mv * 1000 : 0;
++}
++
++static int v500_bms_reset_cc(struct v500_battery *b)
++{
++	int ret, release;
++
++	ret = checked_bits(b->map, BMS_TEST1, RESET_CC, RESET_CC);
++	if (!ret)
++		udelay(100);
++	release = checked_bits(b->map, BMS_TEST1, RESET_CC, 0);
++	return ret ?: release;
++}
++
++static struct v500_bms_sample v500_bms_input(const struct v500_reading *r)
++{
++	return (struct v500_bms_sample) {
++		.ocv_code = r->ocv_code, .cc_discharge_uah = r->cc_discharge_uah,
++		.temp_dc = r->temp, .boot_s = div_s64(r->sample_ms, 1000),
++		.monotonic_us = ktime_to_us(ktime_get()),
++		.cell_uv = r->bms_vi_valid ? r->bms_uv : r->uv,
++		.cell_ua = r->bms_vi_valid ? r->bms_ua : r->ua,
++		.vi_valid = r->bms_vi_valid, .batfet = r->bms_batfet,
++		.charger_boot = v500_charger_active(),
++	};
++}
++
++static int v500_bms_pon(struct v500_battery *b, struct v500_reading *r,
++			struct v500_bms_sample *s, s32 raw_cc)
++{
++	unsigned int pon;
++	bool retry = b->bms.warm_pon_pending;
++	bool warm;
++	u16 sense;
++	int ret, release, i, estimate_uv = 0;
++
++	if (!b->bms.initialized)
++		b->sbl_battery_uv = v500_sbl_battery_uv();
++	warm = retry || (!regmap_read(b->map, BMS_PON_CNTRL_6, &pon) &&
++			 (pon & BMS_PON_WARM));
++	if (s->ocv_uv > 0) {
++		ret = checked_bits(b->map, BMS_TEST1, BMS_ALT_OUTPUT, BMS_ALT_OUTPUT);
++		if (!ret)
++			ret = read_word(b, 6, &sense);
++		release = checked_bits(b->map, BMS_TEST1, BMS_ALT_OUTPUT, 0);
++		if (ret || release)
++			return ret ?: release;
++		/* First MBG result is 15 mV high before settling. MUX 6 in
++		 * the alternative bank is the current sampled with this OCV.
++		 */
++		s->ocv_uv -= 15000;
++		s->ocv_uv -= div_s64((s64)stock_bms_cell_ua(b, (s16)sense) *
++				     (V500_BMS_RBATT_MOHM + V500_BMS_RCONN_MOHM), 1000);
++	}
++	if (warm || raw_cc > 0x00110000 || (s->ocv_uv < 2000000 && raw_cc > 0)) {
++		for (i = 0; i < 3; i++) {
++			int uv;
++
++			msleep(100);
++			ret = read_bms_vi(b, r);
++			if (ret == -EAGAIN)
++				break;
++			if (ret)
++				return ret;
++			uv = r->bms_uv - div_s64((s64)r->bms_ua *
++				(V500_BMS_RBATT_MOHM + V500_BMS_RCONN_MOHM), 1000);
++			estimate_uv = i ? min(estimate_uv, uv) : uv;
++		}
++		if (i == 3 && estimate_uv > 0) {
++			if (!retry && b->sbl_battery_uv) {
++				if (estimate_uv > b->sbl_battery_uv + 70000)
++					estimate_uv = b->sbl_battery_uv + 20000;
++				else if (estimate_uv < b->sbl_battery_uv)
++					estimate_uv = b->sbl_battery_uv;
++			}
++			ret = v500_bms_reset_cc(b);
++			if (ret)
++				return ret;
++			*s = v500_bms_input(r);
++			s->ocv_uv = estimate_uv;
++			s->cc_discharge_uah = 0;
++			r->cc_discharge_uah = 0;
++			r->sample_ms = ktime_to_ms(ktime_get_boottime());
++			b->bms.charge_cc_epoch_valid = false;
++		}
++	}
++	if (s->ocv_uv <= 0)
++		return -ERANGE;
++	if (retry) {
++		b->bms.ocv_uv = s->ocv_uv;
++		b->bms.ocv_temp_dc = s->temp_dc;
++		b->bms.last_cc_uah = 0;
++		b->bms.warm_pon_pending = false;
++	}
++	return 0;
++}
++
++static int v500_stock_gauge(struct v500_battery *b, struct v500_reading *r,
++			   s32 raw_cc)
++{
++	struct v500_bms_sample s = v500_bms_input(r);
++	struct v500_stock_bms *m = &b->bms;
++	bool calculated, reported;
++	bool retry = m->warm_pon_pending;
++	int ret;
++
++	s.ocv_uv = stock_bms_vbat_uv(b, r->ocv_code);
++	if (!m->initialized || retry) {
++		ret = v500_bms_pon(b, r, &s, raw_cc);
++		if (ret)
++			return ret;
++	} else if (s.ocv_uv <= 0) {
++		return -ERANGE;
++	}
++	if (m->initialized && m->last_ocv_code != r->ocv_code && !r->bms_vi_valid) {
++		ret = read_bms_vi(b, r);
++		if (ret && ret != -EAGAIN)
++			return ret;
++		if (!ret) {
++			s.vi_valid = true;
++			s.batfet = r->bms_batfet;
++			s.cell_uv = r->bms_uv;
++			s.cell_ua = r->bms_ua;
++		}
++	}
++	if (retry)
++		m->warm_pon_pending = true;
++	calculated = v500_bms_calculate(m, &s, b->saved_percent, b->sbl_battery_uv);
++	m->warm_pon_pending = false;
++	if (m->after_resume)
++		m->recalc_on_resume = calculated;
++	reported = v500_bms_report(m, s.monotonic_us);
++	r->bms_report_updated = calculated || reported;
++	r->fcc_uah = m->fcc_uah;
++	r->uah = clamp_t(s64, (s64)v500_bms_rc(m) - s.cc_discharge_uah, 0, m->fcc_uah);
++	if (r->bms_report_updated)
++		m->display_soc = v500_bms_display_soc(m, r->uv, s.charger_boot);
++	r->capacity = m->display_soc;
++	b->gauge_initialized = true;
++	return 0;
++}
++
++static void v500_stock_bms_charging(struct v500_battery *b,
++				    struct v500_reading *r)
++{
++	struct v500_stock_bms *m = &b->bms;
++	struct v500_bms_sample s = v500_bms_input(r);
++	bool charging;
++	int fsm, ret;
++
++	if (!m->initialized)
++		return;
++	if (!r->lines[USB] || b->charge_complete) {
++		charging = false;
++	} else {
++		fsm = read_captured_fsm(b);
++		if (fsm < 0)
++			return;
++		/* AWIFI bms_notify_check(): ATC 2A/2B, ON_CHG+BAT, FAST, TRKL. */
++		charging = fsm == 2 || fsm == 18 || fsm == 6 || fsm == 7 || fsm == 8;
++	}
++	if (charging == m->charging)
++		return;
++	ret = checked_bits(b->map, BMS_TOLERANCES, BMS_IBAT_TOL,
++			   charging ? 0x03 : 0x0f);
++	if (ret)
++		dev_warn_ratelimited(b->dev, "BMS IBAT tolerance update: %d\n", ret);
++	if (charging)
++		v500_bms_charge_start(m, &s);
++	else
++		v500_bms_charge_end(m, &s, false);
++}
++
+ static int read_gauge(struct v500_battery *b, struct v500_reading *r)
+ {
+ 	u16 ocv, sense, hi, lo;
+ 	int ocv_mv, ret, release;
++	s32 raw_cc;
+ 	s64 cc_uv, cc_uah, remaining;
+ 	bool first = !b->gauge_initialized;
+ 
+@@ -845,18 +1233,22 @@ static int read_gauge(struct v500_battery *b, struct v500_reading *r)
+ 	if (ret || release)
+ 		return ret ?: release;
+ 	ocv_mv = 1875 + div_s64(1875LL * (ocv - b->ref_low), b->ref_high - b->ref_low);
+-	if (ocv_mv < 2500 || ocv_mv > 4400)
++	if (!b->bl_t10 && (ocv_mv < 2500 || ocv_mv > 4400))
+ 		return -ERANGE;
+ 	/* Positive current and charge counter mean charge into the cell.
+ 	 * The PM8921 itself counts discharge positive across the 10 mOhm shunt.
+ 	 */
+ 	r->ua = div_s64(-(s64)(s16)sense * 2500000, b->gain_codes);
+-	cc_uv = div_s64((s64)(s32)((u32)hi << 16 | lo) * 868056, 10000);
++	raw_cc = (s32)((u32)hi << 16 | lo);
++	cc_uv = div_s64((s64)raw_cc * 868056, 10000);
+ 	cc_uv = div_s64(cc_uv * 25000, div_s64(b->gain_codes * 542535LL, 100000));
+ 	cc_uah = div_s64(cc_uv * 56 * 100, 32764 * 3600);
+ 	r->ocv_code = ocv;
+ 	r->cc_discharge_uah = cc_uah;
+ 	r->sample_ms = ktime_to_ms(ktime_get_boottime());
++	if (b->bl_t10)
++		return v500_stock_gauge(b, r, raw_cc);
++	r->fcc_uah = PACK_UAH;
+ 	/* Keep the temperature associated with a given rest-voltage event.
+ 	 * Cooling during a display-off interval is not a coulomb transfer.
+ 	 */
+@@ -922,25 +1314,82 @@ static int read_gauge(struct v500_battery *b, struct v500_reading *r)
+ 
+ static int anchor_full_gauge(struct v500_battery *b, struct v500_reading *r)
+ {
+-	int ret, release;
+-
+-	/* AWIFI anchors the current OCV epoch at VDD_MAX and resets CC. Read
+-	 * the counter again after releasing the reset, as other readers may
+-	 * rely on the raw counter value and its sample time.
+-	 */
+-	ret = checked_bits(b->map, BMS_TEST1, RESET_CC, RESET_CC);
+-	if (!ret)
+-		udelay(100);
+-	release = checked_bits(b->map, BMS_TEST1, RESET_CC, 0);
+-	if (ret || release)
+-		return ret ?: release;
++	struct v500_stock_bms *m = &b->bms;
++	struct v500_bms_sample end = v500_bms_input(r);
++	int ret;
+ 
++	ret = v500_bms_reset_cc(b);
++	if (ret)
++		return ret;
+ 	dev_info(b->dev, "BMS CC reset at PMIC full: OCV=%u old_cc=%lld uAh\n",
+ 		 r->ocv_code, r->cc_discharge_uah);
+ 	b->full_gauge_pending = false;
+-	b->ocv_base_uah = PACK_UAH;
+-	b->initial_offset_uah = 0;
+-	return read_gauge(b, r);
++	v500_bms_charge_end(m, &end, true);
++	ret = checked_bits(b->map, BMS_TOLERANCES, BMS_IBAT_TOL, 0x0f);
++	if (ret)
++		dev_warn_ratelimited(b->dev, "BMS IBAT tolerance at EOC: %d\n", ret);
++	m->ocv_uv = STOCK_VDD_MAX_UV;
++	m->ocv_temp_dc = r->temp;
++	m->last_ocv_code = r->ocv_code;
++	m->full_anchor = true;
++	m->last_cc_uah = 0;
++	m->calculated_soc = 100;
++	m->reported_soc = 100;
++	m->persist_soc = 100;
++	m->display_soc = 100;
++	ret = read_gauge(b, r);
++	if (!ret) {
++		r->bms_report_updated = true;
++		r->capacity = 100;
++	}
++	return ret;
++}
++
++static enum v500_cell_thermal stock_cell_thermal(enum v500_cell_thermal state,
++						int temp, int uv)
++{
++	bool normal = temp > -50 && temp < 420;
++
++	/* AWIFI compares the ADC value after integer conversion to mV. */
++	if (state == STOCK_TEMP_STOP)
++		return normal ? STOCK_TEMP_NORMAL : STOCK_TEMP_STOP;
++	if (temp > 550 || temp < -100 || (temp >= 450 && uv / 1000 > 4000))
++		return STOCK_TEMP_STOP;
++	if (temp >= 450)
++		return STOCK_TEMP_REDUCED;
++	return normal ? STOCK_TEMP_NORMAL : state;
++}
++
++static void check_stock_cell_thermal(struct v500_battery *b,
++				     struct v500_reading *r,
++				     bool charger_boot)
++{
++	enum v500_cell_thermal old = b->cell_thermal;
++
++	if (!b->bl_t10 || !b->active ||
++	    (b->cell_thermal_sampled && time_before(jiffies, b->next_cell_thermal)))
++		return;
++
++	b->cell_thermal_sampled = true;
++	b->next_cell_thermal = jiffies + msecs_to_jiffies(charger_boot ?
++							STOCK_TEMP_LOGO_MS : STOCK_TEMP_ANDROID_MS);
++	b->cell_thermal = stock_cell_thermal(old, r->temp, r->uv);
++	r->thermal_restart = old == STOCK_TEMP_STOP && b->cell_thermal == STOCK_TEMP_NORMAL;
++	if (old != b->cell_thermal)
++		dev_info(b->dev, "BL-T10 cell thermal: state=%d->%d temp=%d dC cell=%d uV\n",
++			 old, b->cell_thermal, r->temp, r->uv);
++}
++
++static int stock_thermal_health(const struct v500_battery *b,
++				const struct v500_reading *r)
++{
++	bool stopped = b->cell_thermal == STOCK_TEMP_STOP;
++
++	if (r->temp > 550 || (stopped && r->temp >= 420))
++		return POWER_SUPPLY_HEALTH_OVERHEAT;
++	if (r->temp < -100 || (stopped && r->temp <= -50))
++		return POWER_SUPPLY_HEALTH_COLD;
++	return POWER_SUPPLY_HEALTH_GOOD;
+ }
+ 
+ /* PM8921 VBAT_OV tracks the programmed recharge threshold. BL-T10 uses
+@@ -948,13 +1397,16 @@ static int anchor_full_gauge(struct v500_battery *b, struct v500_reading *r)
+  */
+ static int pack_health(const struct v500_battery *b, const struct v500_reading *r)
+ {
++	bool stock_temp = b->bl_t10 && b->active;
++
+ 	if (r->usbin_ov || (!b->bl_t10 && r->uv >= 4320000))
+ 		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+-	if (r->lines[CHARGER_HOT] || r->temp >= 420)
++	if (r->lines[CHARGER_HOT] || (!stock_temp && r->temp >= 420))
+ 		return POWER_SUPPLY_HEALTH_OVERHEAT;
+-	if (r->temp < 100)
++	if (!stock_temp && r->temp < 100)
+ 		return POWER_SUPPLY_HEALTH_COLD;
+-	if (!r->lines[TEMP_OK] || r->lines[FAILED] || r->lines[ATC_FAILED])
++	if (r->lines[FAILED] || r->lines[ATC_FAILED] ||
++	    (!stock_temp && !r->lines[TEMP_OK]))
+ 		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+ 	return POWER_SUPPLY_HEALTH_GOOD;
+ }
+@@ -1027,6 +1479,20 @@ static int sample_pack(struct v500_battery *b, struct v500_reading *r)
+ 		if (r->usbin_uv < 0)
+ 			return -ERANGE;
+ 	}
++	if (b->bl_t10 && b->active) {
++		s64 now_s = div_s64(ktime_to_ms(ktime_get_boottime()), 1000);
++		bool eoc_due = r->lines[USB] && r->lines[FAST] && b->auto_charging &&
++			       b->taper_scheduled && time_after_eq(jiffies, b->next_taper_check);
++
++		ret = stock_bms_calibrate(b, r);
++		if (ret)
++			return ret;
++		if (eoc_due || v500_bms_sample_due(&b->bms, r->uv, now_s)) {
++			ret = read_bms_vi(b, r);
++			if (ret && ret != -EAGAIN)
++				return ret;
++		}
++	}
+ 	ret = read_gauge(b, r);
+ 	if (ret)
+ 		return ret;
+@@ -1044,7 +1510,55 @@ static bool eoc_pack_healthy(const struct v500_battery *b,
+ 			     const struct v500_reading *r)
+ {
+ 	return b->active && r->health == POWER_SUPPLY_HEALTH_GOOD &&
+-	       r->board_valid && !b->timer_fault && !b->voltage_fault;
++	       r->board_valid && !b->timer_fault && !b->voltage_fault &&
++	       b->cell_thermal != STOCK_TEMP_STOP;
++}
++
++static int stock_write_vdd_max(struct v500_battery *b, int mv)
++{
++	u8 code = (mv - 3240) / 20;
++
++	if (mv % 20 >= 10)
++		code |= BIT(7);
++	return write_checked_bits(b->map, VDD_MAX_REG, 0xff, code, true);
++}
++
++static int stock_compensate_vdd(struct v500_battery *b, const struct v500_reading *r,
++				unsigned int loop, int programmed_mv, int terminal_uv)
++{
++	const int nominal_mv = STOCK_VDD_MAX_UV / 1000;
++	int target_mv, delta_mv, step, mv, ret;
++
++	if (!(loop & VDD_LOOP) || !r->bms_batfet)
++		return 0;
++	delta_mv = nominal_mv - terminal_uv / 1000;
++	if (delta_mv > 0 && delta_mv < 13)
++		return 0;
++	target_mv = programmed_mv + delta_mv;
++	if (target_mv < nominal_mv)
++		return 0;
++	/* AWIFI rounds down first, then caps against its 400 mV allowance.
++	 * The PM8921 setter separately rejects requests above 4500 mV.
++	 */
++	target_mv = min(target_mv / 10 * 10, nominal_mv + 400);
++	if (target_mv > STOCK_VDD_SAFE_UV / 1000 || target_mv == programmed_mv)
++		return 0;
++
++	/* The caller has powered USB. Stock moves in 20 mV increments, with
++	 * the final 10 mV selection encoded in bit 7 when necessary.
++	 */
++	step = target_mv > programmed_mv ? 20 : -20;
++	for (mv = programmed_mv; abs(target_mv - mv) >= 20; ) {
++		mv += step;
++		ret = stock_write_vdd_max(b, mv);
++		if (ret)
++			return ret;
++	}
++	ret = stock_write_vdd_max(b, target_mv);
++	if (!ret)
++		dev_info(b->dev, "V500 stock VDD_MAX: %d->%d mV terminal=%d uV net=%d uA loop=%x\n",
++			 programmed_mv, target_mv, terminal_uv, r->bms_ua, loop);
++	return ret;
+ }
+ 
+ /* The LG kernel disables the autonomous EOC FSM before a warm boot.
+@@ -1053,45 +1567,57 @@ static bool eoc_pack_healthy(const struct v500_battery *b,
+ static int check_taper(struct v500_battery *b, const struct v500_reading *r)
+ {
+ 	unsigned int loop, iterm, vmax;
+-	int ret, target_uv, terminal_uv;
+-	int discharge_ma = div_s64(-(s64)r->ua, 1000);
++	int ret, target_mv, terminal_uv;
++	int discharge_ma = div_s64(-(s64)r->bms_ua, 1000);
+ 
+ 	if (!b->auto_charging || b->charge_complete || b->vbatdet_raised ||
+-	    !eoc_pack_healthy(b, r) ||
+-	    !r->lines[USB] || !r->lines[FAST] || !r->lines[TEMP_OK] || r->vcp ||
+-	    r->vbatdet_low || discharge_ma > 0) {
++	    !eoc_pack_healthy(b, r) || !r->lines[USB] || !r->lines[FAST]) {
+ 		b->taper_count = 0;
+-		b->next_taper_check = jiffies + msecs_to_jiffies(10000);
++		b->taper_scheduled = false;
++		return 0;
++	}
++	if (!b->taper_scheduled) {
++		/* Stock arms its first EOC work item when FAST is asserted. */
++		b->taper_scheduled = true;
++		b->next_taper_check = jiffies + msecs_to_jiffies(STOCK_EOC_PERIOD_MS);
+ 		return 0;
+ 	}
+ 	if (time_before(jiffies, b->next_taper_check))
+ 		return 0;
+-	b->next_taper_check = jiffies + msecs_to_jiffies(10000);
++	/* The deadline may have arrived after sample_pack chose its inputs. */
++	if (!r->bms_vi_attempted)
++		return 0;
++	b->next_taper_check = jiffies + msecs_to_jiffies(STOCK_EOC_PERIOD_MS);
++	if (!r->bms_vi_valid) {
++		b->taper_count = 0;
++		return 0;
++	}
+ 	ret = regmap_write(b->map, CHG_TEST, 0x60); /* LG READ_BANK_6 */
+ 	if (!ret)
+ 		ret = regmap_read(b->map, CHG_TEST, &loop);
+ 	if (!ret)
+ 		ret = regmap_read(b->map, 0x215, &iterm);
+ 	if (!ret)
+-		ret = regmap_read(b->map, 0x220, &vmax);
++		ret = regmap_read(b->map, VDD_MAX_REG, &vmax);
+ 	if (ret) {
+ 		b->taper_count = 0;
+ 		return ret;
+ 	}
+ 	loop &= 0xf;
+-	target_uv = 3240000 + (vmax & 0x7f) * 20000 + (vmax & BIT(7) ? 10000 : 0);
+-	terminal_uv = r->uv - div_s64((s64)r->ua * 18, 1000);
++	target_mv = 3240 + (vmax & 0x7f) * 20 + (vmax & BIT(7) ? 10 : 0);
++	terminal_uv = r->bms_uv + discharge_ma * STOCK_RCONN_MOHM;
+ 	/* AWIFI reads VDD_MAX but only uses the loop and current for EOC. */
+-	if ((loop && loop != BIT(3)) || -discharge_ma > 50 + (iterm & 0xf) * 10) {
++	if (!r->lines[TEMP_OK] || r->vcp || r->vbatdet_low || discharge_ma > 0 ||
++	    (loop && loop != VDD_LOOP) || -discharge_ma > 50 + (iterm & 0xf) * 10) {
+ 		b->taper_count = 0;
+-		return 0;
+-	}
+-	if (++b->taper_count == 3) {
++	} else if (++b->taper_count == 3) {
+ 		b->charge_complete = EOC_TAPER;
++		b->taper_scheduled = false;
+ 		dev_info(b->dev, "charge end by PMIC taper: loop=%x terminal=%d uV net=%d uA iterm=%u mA target=%d uV\n",
+-			 loop, terminal_uv, r->ua, 50 + (iterm & 0xf) * 10, target_uv);
++			 loop, terminal_uv, r->bms_ua, 50 + (iterm & 0xf) * 10, target_mv * 1000);
++		return 0;
+ 	}
+-	return 0;
++	return stock_compensate_vdd(b, r, loop, target_mv, terminal_uv);
+ }
+ 
+ /* PM8921 has no supported step between 100 and 500 mA on AWIFI.
+@@ -1122,7 +1648,7 @@ static bool charger_input_ready(struct v500_battery *b, struct v500_reading *r)
+ static int apply_stock_usb_budget(struct v500_battery *b, struct v500_reading *r,
+ 				  enum power_supply_usb_type source, unsigned int ma)
+ {
+-	bool enable = !b->charge_complete;
++	bool enable = !b->charge_complete && b->cell_thermal != STOCK_TEMP_STOP;
+ 	int ret;
+ 
+ 	if (!r->lines[USB])
+@@ -1155,7 +1681,8 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 	enum power_supply_usb_type source;
+ 	enum v500_charge_end was_complete = b->charge_complete;
+ 	bool charger_boot = v500_charger_active();
+-	bool stock_usb, stock_dcp, new_dcp;
++	bool thermal_stop = b->cell_thermal == STOCK_TEMP_STOP;
++	bool stock_usb, stock_dcp, new_dcp, resume_input;
+ 	unsigned int epoch, gadget_ma, ma, request_ma;
+ 	unsigned long flags;
+ 	int dcp_cap_ma = charger_boot ? DCP_OFFMODE_MAX_MA : DCP_NORMAL_MAX_MA;
+@@ -1191,6 +1718,13 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 		ma = 1500;
+ 	else if (source == POWER_SUPPLY_USB_TYPE_CDP && ma >= 500)
+ 		ma = (b->bl_t10 || b->test_cdp_1500) ? 1500 : 500;
++	if (thermal_stop && r->lines[USB] && b->auto_charging) {
++		/* Stock temperature shutdown affects AUTO, not USB_SUSPEND. */
++		ret = checked_bits(b->map, CHG_CTRL3, AUTO_CHARGE, 0);
++		if (ret)
++			return ret;
++		b->auto_charging = false;
++	}
+ 	if (b->bl_t10) {
+ 		unsigned long events = xchg(&b->charge_events, 0);
+ 		bool was_fault = b->timer_fault;
+@@ -1296,6 +1830,10 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 		 */
+ 		if (source != POWER_SUPPLY_USB_TYPE_DCP && source != POWER_SUPPLY_USB_TYPE_CDP)
+ 			limit = min(limit, 475);
++		if (b->cell_thermal == STOCK_TEMP_REDUCED)
++			limit = min(limit, STOCK_TEMP_REDUCED_MA);
++		else if (thermal_stop && b->sample.cell_limit_ua)
++			limit = min(limit, b->sample.cell_limit_ua / 1000);
+ 		ret = checked_bits(b->map, 0x205, 0x3f, (limit - 225) / 50);
+ 		if (ret)
+ 			return ret;
+@@ -1326,9 +1864,13 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 	    source == b->step_source &&
+ 	    (source == POWER_SUPPLY_USB_TYPE_DCP || source == POWER_SUPPLY_USB_TYPE_CDP))
+ 		b->full_input_ma = previous_limit;
++	resume_input = r->thermal_restart && stock_dcp && !new_dcp &&
++		       source == b->step_source && b->programmed_ma >= DCP_MIN_MA;
+ 	request_ma = b->auto_charging ? ma : min(ma, 500U);
+ 	if (b->full_input_ma)
+ 		request_ma = min(ma, b->full_input_ma);
++	else if ((thermal_stop || resume_input) && b->programmed_ma >= DCP_MIN_MA)
++		request_ma = min_t(unsigned int, ma, b->programmed_ma);
+ 	if (stock_dcp && charger_boot && !b->auto_charging &&
+ 	    b->programmed_ma == 100 && !charger_input_ready(b, r))
+ 		request_ma = 100;
+@@ -1345,7 +1887,9 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 		 */
+ 		bool enable = b->auto_charging || time_after_eq(jiffies, b->next_raise);
+ 
+-		enable = enable && !b->charge_complete &&
++		if (resume_input && b->programmed_ma == previous_limit)
++			enable = r->usbin_uv >= USB_COLLAPSE_UV;
++		enable = enable && !b->charge_complete && !thermal_stop &&
+ 			 (!stock_dcp || b->programmed_ma >= DCP_MIN_MA);
+ 		ret = checked_bits(b->map, CHG_CTRL3, AUTO_CHARGE | USB_SUSPEND,
+ 				   enable ? AUTO_CHARGE : 0);
+@@ -1371,11 +1915,12 @@ static void sample_work(struct work_struct *work)
+ 	struct v500_battery *b = container_of(to_delayed_work(work), struct v500_battery, work);
+ 	struct v500_reading r = {};
+ 	enum v500_charge_end was_complete = b->charge_complete;
++	bool charger_boot = v500_charger_active();
+ 	unsigned long delay = msecs_to_jiffies(POLL_MS);
+ 	unsigned long now;
+ 	int ret;
+ 
+-	if (v500_charger_active() && READ_ONCE(detected_source) != POWER_SUPPLY_USB_TYPE_DCP &&
++	if (charger_boot && READ_ONCE(detected_source) != POWER_SUPPLY_USB_TYPE_DCP &&
+ 	    READ_ONCE(budget_ma) < 100)
+ 		inhibit(b);
+ 	ret = sample_pack(b, &r);
+@@ -1384,8 +1929,11 @@ static void sample_work(struct work_struct *work)
+ 	 */
+ 	if (!ret && b->charge_monitor && r.lines[USB])
+ 		__pm_wakeup_event(b->charge_monitor, 3 * POLL_MS);
+-	if (!ret)
++	if (!ret) {
++		/* Establish a thermal state before allowing the first AUTO write. */
++		check_stock_cell_thermal(b, &r, charger_boot);
+ 		ret = apply_budget(b, &r);
++	}
+ 	if (ret) {
+ 		b->charge_complete = was_complete;
+ 		if (ret == -ENODEV && b->gauge_initialized) {
+@@ -1394,6 +1942,9 @@ static void sample_work(struct work_struct *work)
+ 			b->full_gauge_pending = false;
+ 			b->gauge_initialized = false;
+ 			b->saved_percent = -1;
++			b->cell_thermal_sampled = false;
++			b->cell_thermal = STOCK_TEMP_NORMAL;
++			b->bms = (struct v500_stock_bms) {};
+ 		}
+ 	} else if (!was_complete && b->charge_complete && !b->auto_charging) {
+ 		b->full_gauge_pending = true;
+@@ -1403,12 +1954,21 @@ static void sample_work(struct work_struct *work)
+ 		if (!ret)
+ 			ret = anchor_full_gauge(b, &r);
+ 	}
++	if (!ret && b->bl_t10) {
++		v500_stock_bms_charging(b, &r);
++		if (b->bms.low_voltage && b->charge_monitor)
++			__pm_wakeup_event(b->charge_monitor, 3 * POLL_MS);
++	}
+ 	if (ret) {
++		b->taper_count = 0;
++		b->taper_scheduled = false;
+ 		if (inhibit(b))
+ 			dev_err_ratelimited(b->dev, "Cannot confirm charger inhibited\n");
+ 		dev_warn_ratelimited(b->dev, "PM8921 battery sample/control: %d\n", ret);
+ 	} else if (!r.lines[USB]) {
+ 		r.status = POWER_SUPPLY_STATUS_DISCHARGING;
++	} else if (b->cell_thermal == STOCK_TEMP_STOP) {
++		r.status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 	} else if (r.limit_ua && (b->charge_complete || (b->auto_charging && r.lines[DONE]))) {
+ 		r.status = POWER_SUPPLY_STATUS_FULL;
+ 	} else if (b->auto_charging && r.limit_ua && (r.lines[FAST] || r.lines[TRICKLE]) && r.ua > 0) {
+@@ -1416,10 +1976,14 @@ static void sample_work(struct work_struct *work)
+ 	} else {
+ 		r.status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 	}
++	if (!ret && b->bl_t10 && b->active && r.health == POWER_SUPPLY_HEALTH_GOOD)
++		r.health = stock_thermal_health(b, &r);
+ 	if (!ret && b->test_cdp_1500)
+ 		dev_info(b->dev, "CDP test sample: VBAT_OV=%d VREG_OV=%d cell_uV=%d temp_deciC=%d net_uA=%d input_limit_uA=%d\n",
+ 			 r.lines[VBAT_OV], r.lines[VREG_OV],
+ 			 r.uv, r.temp, r.ua, r.limit_ua);
++	if (!ret && b->bl_t10 && r.bms_report_updated)
++		stock_backup_soc_iavg(b, &r);
+ 	mutex_lock(&b->lock);
+ 	b->error = ret;
+ 	r.charge_end = r.status == POWER_SUPPLY_STATUS_FULL ? b->charge_complete : EOC_NONE;
+@@ -1432,13 +1996,22 @@ static void sample_work(struct work_struct *work)
+ 		now = jiffies;
+ 		delay = time_after(b->dcp_due, now) ? b->dcp_due - now : 1;
+ 	}
++	now = jiffies;
++	if (b->taper_scheduled)
++		delay = min(delay, time_after(b->next_taper_check, now) ?
++			    b->next_taper_check - now : 1);
++	if (b->cell_thermal_sampled && time_after(b->next_cell_thermal, now))
++		delay = min(delay, b->next_cell_thermal - now);
++	if (b->bl_t10 && b->bms.low_voltage)
++		delay = min(delay, msecs_to_jiffies(1000));
+ 	schedule_delayed_work(&b->work, delay);
+ }
+ 
+ static enum power_supply_property battery_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
+-	POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, POWER_SUPPLY_PROP_TEMP_AMBIENT,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+ };
+@@ -1580,6 +2153,7 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT: val->intval = r.cell_limit_ua; break;
+ 	case POWER_SUPPLY_PROP_CAPACITY: val->intval = r.capacity; break;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER: val->intval = r.uah; break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL: val->intval = r.fcc_uah; break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY: val->intval = POWER_SUPPLY_TECHNOLOGY_LIPO; break;
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN: val->intval = PACK_UAH; break;
+ 	default: return -EINVAL;
+@@ -1606,6 +2180,8 @@ static int pause_charger(struct device *dev)
+ 	b->stopped = true;
+ 	spin_unlock_irqrestore(&budget_lock, flags);
+ 	cancel_delayed_work_sync(&b->work);
++	if (b->bl_t10 && b->bms.initialized)
++		b->bms.suspend_soc = b->bms.reported_soc;
+ 	mutex_lock(&b->lock);
+ 	b->error = -ENODATA;
+ 	mutex_unlock(&b->lock);
+@@ -1666,6 +2242,8 @@ static int resume_charger(struct device *dev)
+ 
+ 	spin_lock_irqsave(&budget_lock, flags);
+ 	b->stopped = false;
++	if (b->bl_t10 && b->bms.initialized)
++		b->bms.after_resume = true;
+ 	mod_delayed_work(system_wq, &b->work, 0);
+ 	spin_unlock_irqrestore(&budget_lock, flags);
+ 	return 0;
+@@ -1758,20 +2336,21 @@ static void end_cycle_wake(void *data)
+ 	wakeup_source_unregister(ws);
+ }
+ 
+-static int get_usbin_ov_irq(struct platform_device *pdev, unsigned int usb_irq)
++static int get_pmic_level_irq(struct platform_device *pdev, unsigned int usb_irq,
++			      const char *name, unsigned int hwirq)
+ {
+ 	struct irq_data *valid = irq_get_irq_data(usb_irq);
+ 	struct irq_fwspec spec = {
+ 		.param_count = 2,
+-		.param = { PM8921_USBIN_OV, IRQ_TYPE_NONE },
++		.param = { hwirq, IRQ_TYPE_NONE },
+ 	};
+ 	unsigned int mapped;
+-	int irq = platform_get_irq_byname_optional(pdev, "usbin-ov");
++	int irq = platform_get_irq_byname_optional(pdev, name);
+ 
+ 	if (irq >= 0 || irq == -EPROBE_DEFER)
+ 		return irq;
+-	/* Older V500 DTBs only name USBIN_VALID. Map the fixed PM8921
+-	 * sibling for read-only access to the independent USBIN_OV level.
++	/* Older V500 DTBs name USBIN_VALID. Map a fixed PM8921 sibling
++	 * in the same IRQ domain for read-only level access.
+ 	 */
+ 	if (!valid || !valid->domain || valid->hwirq != PM8921_USBIN_VALID ||
+ 	    !of_device_is_compatible(pdev->dev.parent->of_node, "qcom,pm8921"))
+@@ -1901,9 +2480,15 @@ static int v500_probe(struct platform_device *pdev)
+ 		if (b->irq[i] < 0)
+ 			return b->irq[i];
+ 	}
+-	b->usbin_ov_irq = get_usbin_ov_irq(pdev, b->irq[USB]);
++	b->usbin_ov_irq = get_pmic_level_irq(pdev, b->irq[USB], "usbin-ov", PM8921_USBIN_OV);
+ 	if (b->usbin_ov_irq < 0)
+ 		return dev_err_probe(dev, b->usbin_ov_irq, "USBIN_OV level\n");
++	if (b->bl_t10) {
++		b->bms_batfet_irq = get_pmic_level_irq(pdev, b->irq[USB], "batfet", PM8921_BATFET);
++		if (b->bms_batfet_irq < 0)
++			return dev_err_probe(dev, b->bms_batfet_irq, "BATFET level\n");
++		b->bms_usb_delta_uv = 1800;
++	}
+ 	ret = irq_set_irqchip_state(b->irq[VREG_OV], IRQCHIP_STATE_MASKED, true);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "mask VREG_OV in PM8921\n");
+@@ -1959,7 +2544,7 @@ static void v500_shutdown(struct platform_device *pdev)
+ 	 * original unscaled format consumed by 14.1, TWRP and the next boot.
+ 	 */
+ 	mutex_lock(&b->lock);
+-	if (!b->error && b->sample.health == POWER_SUPPLY_HEALTH_GOOD &&
++	if (!b->bl_t10 && !b->error && b->sample.health == POWER_SUPPLY_HEALTH_GOOD &&
+ 	    time_before(jiffies, b->stamp + msecs_to_jiffies(3 * POLL_MS))) {
+ 		raw_soc = DIV_ROUND_CLOSEST(b->sample.uah, PACK_UAH / 100);
+ 		if (regmap_write(b->map, LG_SHUTDOWN_SOC, raw_soc ?: 0xff))
+diff --git a/drivers/power/supply/v500-stock-bms.h b/drivers/power/supply/v500-stock-bms.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2874864afef20f8e3c05b5ec91309f9ae4133054
+--- /dev/null
++++ b/drivers/power/supply/v500-stock-bms.h
+@@ -0,0 +1,635 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * AWIFI BL-T10 tables and integer model from LG's PM8921 BMS and the
++ * batterydata library in V500 V20f/V30b. Included after v500-battery-data.h.
++ * The PM8921 counter counts discharge; public cell current counts charge.
++ */
++#ifndef V500_STOCK_BMS_H
++#define V500_STOCK_BMS_H
++
++#define V500_BMS_CUTOFF_UV 3400000
++#define V500_BMS_RCONN_MOHM 18
++#define V500_BMS_RBATT_MOHM 102
++#define V500_BMS_FCC_RECORDS 5
++#define V500_BMS_LOAD_SAMPLES 16
++#define V500_BMS_UNSET (-1)
++
++static const int v500_bms_temp_c[] = { -20, 0, 25, 40, 60 };
++static const int v500_bms_fcc_mah[] = { 4635, 4639, 4636, 4625, 4586 };
++static const int v500_bms_rbatt_sf[][5] = {
++	{ 1115, 209, 100, 91, 92 }, { 1115, 209, 100, 91, 92 },
++	{ 1133, 216, 101, 92, 92 }, { 1178, 222, 103, 94, 94 },
++	{ 1088, 240, 106, 95, 95 }, { 1106, 250, 110, 98, 96 },
++	{ 1110, 248, 113, 100, 97 }, { 1121, 247, 120, 103, 99 },
++	{ 1147, 229, 127, 109, 103 }, { 1186, 223, 105, 95, 94 },
++	{ 1235, 226, 103, 94, 94 }, { 1290, 232, 106, 96, 95 },
++	{ 1353, 241, 107, 97, 96 }, { 1432, 256, 108, 99, 97 },
++	{ 1520, 280, 110, 96, 94 }, { 1610, 309, 111, 96, 94 },
++	{ 1709, 345, 112, 97, 95 }, { 1788, 377, 115, 98, 94 },
++	{ 1848, 414, 117, 99, 96 }, { 1842, 442, 121, 100, 96 },
++	{ 1855, 459, 124, 102, 96 }, { 1894, 480, 126, 102, 98 },
++	{ 1941, 505, 130, 102, 98 }, { 1997, 527, 130, 102, 97 },
++	{ 2060, 544, 128, 102, 97 }, { 2140, 562, 131, 103, 98 },
++	{ 2321, 593, 134, 104, 99 }, { 2769, 635, 141, 108, 101 },
++	{ 3503, 693, 150, 115, 105 }, { 4852, 784, 176, 140, 123 },
++};
++
++struct v500_bms_fcc_record {
++	int real_uah, real_temp_dc, cycles;
++	int working_uah, working_temp_dc;
++};
++
++struct v500_stock_bms {
++	bool initialized, report_down_step, charging, full_anchor;
++	bool after_resume, recalc_on_resume, charge_cc_epoch_valid;
++	bool low_voltage, warm_pon_pending;
++	unsigned int load_index, load_count, fcc_updates, low_reports, logo_low;
++	int load_ma[V500_BMS_LOAD_SAMPLES];
++	int fcc_adjusted_mah[ARRAY_SIZE(v500_bms_fcc_mah)];
++	struct v500_bms_fcc_record records[V500_BMS_FCC_RECORDS];
++	int shutdown_iavg_ma, iavg_ua, uuc_iavg_ma, uuc_pc;
++	int learned_mah, learned_temp_dc, charge_cycles, cycle_increase;
++	int ocv_uv, ocv_temp_dc, last_ocv_code, last_soc_est;
++	int calculated_soc, reported_soc, persist_soc, display_soc, suspend_soc;
++	int fcc_uah, uuc_uah, remaining_uah, rbatt_mohm;
++	int start_soc, start_real_soc, start_ocv_pc;
++	int soc_at_cv, current_at_cv_ua, prev_cv_uv, prev_cv_soc;
++	s64 start_cc_uah, last_cc_uah;
++	s64 sample_s, report_us, charge_time_us, catch_up_time_us;
++};
++
++struct v500_bms_sample {
++	s64 cc_discharge_uah, boot_s, monotonic_us;
++	int ocv_uv, ocv_code, temp_dc, cell_uv, cell_ua;
++	bool vi_valid, batfet, charge_active, charger_boot;
++};
++
++static int v500_bms_lerp(int y0, int x0, int y1, int x1, int x)
++{
++	if (y0 == y1 || x == x0)
++		return y0;
++	if (x0 == x1 || x == x1)
++		return y1;
++	return y0 + div_s64((s64)(y1 - y0) * (x - x0), x1 - x0);
++}
++
++static int v500_bms_temp_index(int temp)
++{
++	int col = 0;
++
++	while (col < ARRAY_SIZE(v500_bms_temp_c) - 1 &&
++	       temp > v500_bms_temp_c[col])
++		col++;
++	return col;
++}
++
++static int v500_bms_temp_value(const int *values, int temp)
++{
++	int col = v500_bms_temp_index(temp);
++
++	if (!col || temp >= v500_bms_temp_c[col])
++		return values[col];
++	return v500_bms_lerp(values[col - 1], v500_bms_temp_c[col - 1],
++			     values[col], v500_bms_temp_c[col], temp);
++}
++
++static int v500_bms_temp_fcc(int temp_dc)
++{
++	return v500_bms_temp_value(v500_bms_fcc_mah, temp_dc / 10);
++}
++
++static void v500_bms_refresh_fcc(struct v500_stock_bms *m)
++{
++	int i, nominal_mah;
++
++	if (m->learned_mah <= 0)
++		return;
++	nominal_mah = v500_bms_temp_fcc(m->learned_temp_dc);
++	for (i = 0; i < ARRAY_SIZE(v500_bms_fcc_mah); i++) {
++		int ratio = v500_bms_fcc_mah[i] * 1000 / nominal_mah;
++
++		m->fcc_adjusted_mah[i] = ratio * m->learned_mah / 1000;
++	}
++}
++
++static int v500_bms_fcc(const struct v500_stock_bms *m, int temp_dc)
++{
++	const int *values = m->learned_mah > 0 ?
++		m->fcc_adjusted_mah : v500_bms_fcc_mah;
++
++	/* AWIFI's FCC scale-factor table contains one fixed 100% entry. */
++	return v500_bms_temp_value(values, temp_dc / 10) * 1000;
++}
++
++static int v500_bms_soc_row(int soc, int rows)
++{
++	int row = 0;
++
++	while (row < rows - 1 && soc < ocv_table[row].percent)
++		row++;
++	return row;
++}
++
++static int v500_bms_ocv_mv(int temp_dc, int soc)
++{
++	int temp = temp_dc / 10;
++	int row = v500_bms_soc_row(soc, ARRAY_SIZE(ocv_table));
++	int lower = v500_bms_temp_value(ocv_table[row].mv, temp);
++
++	if (!row || soc <= ocv_table[row].percent)
++		return lower;
++	return v500_bms_lerp(v500_bms_temp_value(ocv_table[row - 1].mv, temp),
++			     ocv_table[row - 1].percent,
++			     lower, ocv_table[row].percent, soc);
++}
++
++static int v500_bms_column_pc(int col, int mv, bool exact_temp)
++{
++	int i;
++
++	for (i = 1; i < ARRAY_SIZE(ocv_table); i++) {
++		if (mv >= ocv_table[i - 1].mv[col])
++			return ocv_table[i - 1].percent;
++		if (mv == ocv_table[i].mv[col])
++			return ocv_table[i].percent;
++		if (mv > ocv_table[i].mv[col]) {
++			/* The binary uses different endpoint order in its
++			 * exact-column and bracketing-column branches.
++			 */
++			int start = exact_temp ? i : i - 1;
++			int end = exact_temp ? i - 1 : i;
++
++			return v500_bms_lerp(ocv_table[start].percent,
++					     ocv_table[start].mv[col],
++					     ocv_table[end].percent,
++					     ocv_table[end].mv[col], mv);
++		}
++	}
++	return 0;
++}
++
++static int v500_bms_pc_at(int temp, int mv)
++{
++	int col = v500_bms_temp_index(temp);
++	int low, high;
++
++	if (!col || temp >= v500_bms_temp_c[col])
++		return v500_bms_column_pc(col, mv, true);
++	if (mv >= ocv_table[0].mv[col])
++		return 100;
++	if (mv <= ocv_table[ARRAY_SIZE(ocv_table) - 1].mv[col - 1])
++		return 0;
++	low = v500_bms_column_pc(col - 1, mv, false);
++	high = v500_bms_column_pc(col, mv, false);
++	if (low && high)
++		return v500_bms_lerp(low, v500_bms_temp_c[col - 1],
++				     high, v500_bms_temp_c[col], temp);
++	return high ?: low ?: 100;
++}
++
++static int v500_bms_pc(int temp_dc, int ocv_uv)
++{
++	return v500_bms_pc_at(temp_dc / 10, ocv_uv / 1000);
++}
++
++static int v500_bms_rbatt(int temp_dc, int soc)
++{
++	int temp = temp_dc / 10;
++	int row = v500_bms_soc_row(soc, ARRAY_SIZE(v500_bms_rbatt_sf));
++	int sf = v500_bms_temp_value(v500_bms_rbatt_sf[row], temp);
++
++	if (row && soc > ocv_table[row].percent)
++		sf = v500_bms_lerp(v500_bms_temp_value(v500_bms_rbatt_sf[row - 1], temp),
++				  ocv_table[row - 1].percent,
++				  sf, ocv_table[row].percent, soc);
++	return V500_BMS_RBATT_MOHM * sf / 100 + V500_BMS_RCONN_MOHM;
++}
++
++static int v500_bms_terminal_pc(int temp_dc, int load_ma)
++{
++	int soc, rbatt = 0, delta_uv = 0, prev_rbatt = 0, prev_delta_uv = 0;
++
++	for (soc = 0; soc <= 100; soc++) {
++		rbatt = v500_bms_rbatt(temp_dc, soc);
++		delta_uv = v500_bms_ocv_mv(temp_dc, soc) * 1000 -
++			(V500_BMS_CUTOFF_UV + rbatt * load_ma);
++		if (delta_uv > 0)
++			break;
++		prev_rbatt = rbatt;
++		prev_delta_uv = delta_uv;
++	}
++	rbatt = v500_bms_lerp(rbatt, delta_uv, prev_rbatt, prev_delta_uv, 0);
++	return v500_bms_pc(temp_dc, V500_BMS_CUTOFF_UV + rbatt * load_ma);
++}
++
++static int v500_bms_load(struct v500_stock_bms *m,
++			 const struct v500_bms_sample *s, int elapsed_s)
++{
++	int i, total_ma = 0;
++
++	if (!m->load_count) {
++		m->iavg_ua = -s->cell_ua;
++		if (m->shutdown_iavg_ma) {
++			for (i = 0; i < ARRAY_SIZE(m->load_ma); i++)
++				m->load_ma[i] = m->shutdown_iavg_ma;
++			m->load_count = ARRAY_SIZE(m->load_ma);
++		}
++	} else if (elapsed_s >= 15) {
++		m->iavg_ua = div_s64((s->cc_discharge_uah - m->last_cc_uah) * 3600,
++				     elapsed_s);
++	}
++	m->last_cc_uah = s->cc_discharge_uah;
++	m->load_ma[m->load_index] = max(m->iavg_ua / 1000, 250);
++	m->load_index = (m->load_index + 1) % ARRAY_SIZE(m->load_ma);
++	if (m->load_count < ARRAY_SIZE(m->load_ma))
++		m->load_count++;
++	for (i = 0; i < m->load_count; i++)
++		total_ma += m->load_ma[i];
++	return DIV_ROUND_CLOSEST(total_ma, m->load_count);
++}
++
++static int v500_bms_unusable(struct v500_stock_bms *m,
++			     const struct v500_bms_sample *s, int elapsed_s)
++{
++	int load_ma = v500_bms_load(m, s, elapsed_s);
++	int target_pc = v500_bms_terminal_pc(s->temp_dc, load_ma);
++	int step = max(elapsed_s / 60, 1);
++
++	if (m->uuc_pc >= 0 && abs(m->uuc_pc - target_pc) > step) {
++		int uv;
++
++		target_pc = m->uuc_pc + (target_pc > m->uuc_pc ? step : -step);
++		uv = max(v500_bms_ocv_mv(s->temp_dc, target_pc) * 1000,
++			 V500_BMS_CUTOFF_UV);
++		load_ma = max((uv - V500_BMS_CUTOFF_UV) / m->rbatt_mohm, 1);
++	}
++	m->uuc_pc = target_pc;
++	m->uuc_iavg_ma = load_ma;
++	return m->fcc_uah * target_pc / 100;
++}
++
++static int v500_bms_rc(const struct v500_stock_bms *m)
++{
++	int pc = v500_bms_pc(m->ocv_temp_dc, m->ocv_uv);
++
++	return m->fcc_uah * pc / 100;
++}
++
++static int v500_bms_usable_soc(const struct v500_stock_bms *m,
++			       s64 remaining_uah, bool nearest)
++{
++	int usable_fcc_uah = m->fcc_uah - m->uuc_uah;
++	s64 numerator = (remaining_uah - m->uuc_uah) * 100;
++
++	if (usable_fcc_uah <= 0)
++		return 0;
++	if (nearest)
++		numerator += numerator >= 0 ? usable_fcc_uah / 2 : -usable_fcc_uah / 2;
++	return div_s64(numerator, usable_fcc_uah);
++}
++
++static int v500_bms_ocv_for_soc(const struct v500_stock_bms *m,
++				const struct v500_bms_sample *s, int soc)
++{
++	int rc = (m->fcc_uah - m->uuc_uah) * soc / 100 +
++		 m->uuc_uah + s->cc_discharge_uah;
++	int pc = clamp(DIV_ROUND_CLOSEST(rc * 100, m->fcc_uah), 0, 100);
++	int mv = v500_bms_ocv_mv(s->temp_dc, pc);
++	int new_pc = v500_bms_pc(s->temp_dc, mv * 1000);
++	int step = 5, count;
++
++	for (count = 0; count <= 4320 - 3400 + 1 && new_pc != pc; count++) {
++		int old_mv = mv;
++		int old_pc = new_pc;
++
++		mv += new_pc > pc ? -step : step;
++		new_pc = v500_bms_pc(s->temp_dc, mv * 1000);
++		if ((new_pc > pc && old_pc < pc) || (new_pc < pc && old_pc > pc)) {
++			if (step == 5) {
++				step = 1;
++			} else {
++				if (abs(new_pc - pc) > abs(old_pc - pc))
++					mv = old_mv;
++				break;
++			}
++		}
++	}
++	return mv * 1000;
++}
++
++static int v500_bms_cv(struct v500_stock_bms *m,
++		       const struct v500_bms_sample *s, int soc)
++{
++	int terminal_uv = s->cell_uv - div_s64((s64)s->cell_ua *
++					      V500_BMS_RCONN_MOHM, 1000);
++	int cv_soc;
++
++	if (m->soc_at_cv < 0) {
++		if (terminal_uv >= 4320000) {
++			m->soc_at_cv = soc;
++			m->prev_cv_soc = soc;
++			m->current_at_cv_ua = s->cell_ua;
++		}
++		m->prev_cv_uv = terminal_uv;
++		return soc;
++	}
++
++	if (terminal_uv >= m->prev_cv_uv) {
++		cv_soc = v500_bms_lerp(m->soc_at_cv, m->current_at_cv_ua,
++				      100, 200000, s->cell_ua);
++		cv_soc = clamp(cv_soc, 0, 100);
++		if (cv_soc > m->prev_cv_soc) {
++			m->prev_cv_soc = cv_soc;
++			m->ocv_uv = v500_bms_ocv_for_soc(m, s, cv_soc);
++		}
++	}
++	m->prev_cv_uv = terminal_uv;
++	return m->prev_cv_soc;
++}
++
++static int v500_bms_adjust_soc(struct v500_stock_bms *m,
++			      const struct v500_bms_sample *s, int soc)
++{
++	int ocv_est_uv, soc_est, n, pc, pc_new, mv, delta_uv, limit_uv;
++
++	if (!s->vi_valid || m->fcc_uah <= m->uuc_uah)
++		return soc;
++	if (s->cell_ua > 0 && s->batfet)
++		return v500_bms_cv(m, s, soc);
++	ocv_est_uv = s->cell_uv - div_s64((s64)s->cell_ua * m->rbatt_mohm, 1000);
++	pc = v500_bms_pc(s->temp_dc, ocv_est_uv);
++	soc_est = v500_bms_usable_soc(m, m->fcc_uah * pc / 100, false);
++	soc_est = clamp(soc_est, 0, 100);
++	if (soc_est == soc || soc_est > 15 || soc >= 90)
++		return soc;
++	n = clamp(soc + soc_est + (m->last_soc_est < 0 ? soc : m->last_soc_est),
++		  1, 200);
++	m->last_soc_est = soc_est;
++	pc = v500_bms_pc(m->ocv_temp_dc, m->ocv_uv);
++	if (pc > 0) {
++		mv = 1;
++		pc_new = v500_bms_pc(m->ocv_temp_dc, m->ocv_uv - mv * 1000);
++		while (pc_new == pc) {
++			mv += 10;
++			pc_new = v500_bms_pc(m->ocv_temp_dc, m->ocv_uv - mv * 1000);
++		}
++	} else {
++		pc = 1;
++		pc_new = 0;
++		mv = 1;
++	}
++	delta_uv = div_s64((s64)(soc - soc_est) * mv * 1000, n * (pc - pc_new));
++	limit_uv = DIV_ROUND_CLOSEST(abs(s->cell_ua), 1000);
++	if (!m->low_voltage)
++		limit_uv = min(limit_uv, m->ocv_uv > 3800000 ? 50 : 100);
++	m->ocv_uv = min(m->ocv_uv - clamp(delta_uv, -limit_uv, limit_uv), 4320000);
++	soc = clamp(v500_bms_usable_soc(m, v500_bms_rc(m) -
++				       s->cc_discharge_uah, false), 0, 100);
++	return soc == 0 && soc_est >= 3 ? 1 : soc;
++}
++
++static int v500_bms_scaled_soc(int soc, bool charger_boot)
++{
++	return min(100, max(soc, 0) * (charger_boot ? 103 : 104) / 101);
++}
++
++static void v500_bms_charge_start(struct v500_stock_bms *m,
++				 const struct v500_bms_sample *s)
++{
++	m->charging = true;
++	m->start_soc = v500_bms_scaled_soc(m->reported_soc, s->charger_boot);
++	m->start_real_soc = div_s64((v500_bms_rc(m) - s->cc_discharge_uah) * 100,
++				     m->fcc_uah);
++	/* Legacy charging_began passes deci-degrees directly to interpolate_pc. */
++	m->start_ocv_pc = v500_bms_pc_at(s->temp_dc, m->ocv_uv / 1000);
++	m->charge_cc_epoch_valid = true;
++	m->start_cc_uah = s->cc_discharge_uah;
++	m->charge_time_us = 0;
++	m->catch_up_time_us = 0;
++	m->soc_at_cv = V500_BMS_UNSET;
++}
++
++static void v500_bms_record_fcc(struct v500_stock_bms *m, int new_uah, int temp_dc)
++{
++	struct v500_bms_fcc_record *record;
++	int i, average = 0, adjusted = 0, tolerance;
++	int nominal_mah = v500_bms_temp_fcc(temp_dc);
++
++	record = &m->records[m->fcc_updates % ARRAY_SIZE(m->records)];
++	*record = (struct v500_bms_fcc_record) {
++		.real_uah = new_uah, .real_temp_dc = temp_dc,
++		.working_uah = new_uah, .working_temp_dc = temp_dc,
++		.cycles = m->charge_cycles,
++	};
++	m->fcc_updates++;
++	if (m->fcc_updates < ARRAY_SIZE(m->records))
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(m->records); i++)
++		if (m->records[i].cycles + 50 < m->charge_cycles)
++			return;
++
++	for (i = 0; i < ARRAY_SIZE(m->records); i++) {
++		int old_mah;
++
++		record = &m->records[i];
++		if (record->working_temp_dc != temp_dc) {
++			old_mah = v500_bms_temp_fcc(record->working_temp_dc);
++			/* Preserve the Stock integer division before multiplication. */
++			record->working_uah = record->working_uah / old_mah * nominal_mah;
++			record->working_temp_dc = temp_dc;
++		}
++		average += record->working_uah;
++	}
++	average /= ARRAY_SIZE(m->records);
++	tolerance = average * 5 / 100;
++	for (i = 0; i < ARRAY_SIZE(m->records); i++) {
++		record = &m->records[i];
++		if (abs(record->working_uah - average) > tolerance)
++			record->working_uah = average;
++		adjusted += record->working_uah;
++	}
++	m->learned_mah = adjusted / ARRAY_SIZE(m->records) / 1000;
++	m->learned_temp_dc = temp_dc;
++	v500_bms_refresh_fcc(m);
++}
++
++static void v500_bms_charge_end(struct v500_stock_bms *m,
++				const struct v500_bms_sample *s, bool full)
++{
++	int fcc_uah, delta_soc, end_soc;
++	s64 delta_cc, new_uah;
++
++	if (!m->charging)
++		return;
++	if (full && m->start_soc <= 20 && m->start_ocv_pc <= 30 &&
++	    m->charge_cc_epoch_valid) {
++		delta_soc = 100 - m->start_real_soc;
++		delta_cc = m->start_cc_uah - s->cc_discharge_uah;
++		fcc_uah = v500_bms_fcc(m, s->temp_dc);
++		/* Do not learn across a changed/reset hardware CC reference. */
++		if (delta_soc > 0 && delta_cc > 0) {
++			new_uah = div_s64(delta_cc * 100, delta_soc);
++			if (new_uah >= fcc_uah / 2 && new_uah * 100 <= (s64)fcc_uah * 105)
++				v500_bms_record_fcc(m, new_uah, s->temp_dc);
++		}
++	}
++	end_soc = full ? 100 : m->calculated_soc;
++	if (end_soc > m->start_soc) {
++		m->cycle_increase += end_soc - m->start_soc;
++		if (m->cycle_increase > 100) {
++			m->charge_cycles++;
++			m->cycle_increase %= 100;
++		}
++	}
++	m->charging = false;
++	m->soc_at_cv = V500_BMS_UNSET;
++	m->charge_time_us = 0;
++	m->catch_up_time_us = 0;
++}
++
++static bool v500_bms_low_voltage(const struct v500_stock_bms *m, int uv)
++{
++	return uv <= V500_BMS_CUTOFF_UV + (m->low_voltage ? 70000 : 20000);
++}
++
++static bool v500_bms_sample_due(const struct v500_stock_bms *m, int uv, s64 now_s)
++{
++	int period_s = v500_bms_low_voltage(m, uv) ? 1 : 20;
++
++	return !m->initialized || m->warm_pon_pending || now_s - m->sample_s >= period_s;
++}
++
++static bool v500_bms_calculate(struct v500_stock_bms *m,
++			       const struct v500_bms_sample *s,
++			       int shutdown_soc, int sbl_uv)
++{
++	bool first = !m->initialized;
++	bool new_ocv = !first && m->last_ocv_code != s->ocv_code;
++	int elapsed_s = first ? 0 : min_t(s64, INT_MAX, s->boot_s - m->sample_s);
++	int soc, soc_rbatt;
++
++	if (!new_ocv && !v500_bms_sample_due(m, s->cell_uv, s->boot_s))
++		return false;
++	if (s->vi_valid)
++		m->low_voltage = v500_bms_low_voltage(m, s->cell_uv);
++	if (first || new_ocv) {
++		m->ocv_uv = s->ocv_uv;
++		m->ocv_temp_dc = s->temp_dc;
++		m->last_ocv_code = s->ocv_code;
++		m->last_cc_uah = 0;
++		m->full_anchor = false;
++		m->charge_cc_epoch_valid = false;
++	}
++	if (first) {
++		m->uuc_pc = V500_BMS_UNSET;
++		m->last_soc_est = V500_BMS_UNSET;
++		m->soc_at_cv = V500_BMS_UNSET;
++		m->reported_soc = V500_BMS_UNSET;
++		m->logo_low = sbl_uv > 3400000 ? 0 : 1;
++	}
++	m->sample_s = s->boot_s;
++	m->fcc_uah = v500_bms_fcc(m, s->temp_dc);
++	m->remaining_uah = v500_bms_rc(m) - s->cc_discharge_uah;
++	soc_rbatt = div_s64((s64)m->remaining_uah * 100, m->fcc_uah);
++	m->rbatt_mohm = v500_bms_rbatt(s->temp_dc, soc_rbatt);
++	m->uuc_uah = v500_bms_unusable(m, s, elapsed_s);
++	soc = v500_bms_usable_soc(m, m->remaining_uah, true);
++	if (first && soc < 0) {
++		m->ocv_uv = v500_bms_ocv_for_soc(m, s, 0);
++		soc = 0;
++	}
++	soc = clamp(soc, 0, 100);
++	if (first && shutdown_soc >= 0 && soc != shutdown_soc &&
++	    abs(soc - shutdown_soc) <= 25 && (soc || sbl_uv >= 3500000)) {
++		m->ocv_uv = v500_bms_ocv_for_soc(m, s, shutdown_soc);
++		soc = shutdown_soc;
++	}
++	m->calculated_soc = v500_bms_adjust_soc(m, s, soc);
++	m->remaining_uah = v500_bms_rc(m) - s->cc_discharge_uah;
++	m->initialized = true;
++	return true;
++}
++
++static bool v500_bms_report(struct v500_stock_bms *m, s64 now_us)
++{
++	int soc = m->calculated_soc, last_soc = m->reported_soc;
++	s64 elapsed_us = m->report_us ? now_us - m->report_us : 0;
++
++	if (elapsed_us > 0 && elapsed_us < 100000 && last_soc >= 0)
++		return false;
++	if (m->charging) {
++		if (!m->charge_time_us)
++			m->catch_up_time_us = clamp_t(s64,
++				(s64)(soc - last_soc) * 60000000, 0, 600000000);
++		m->charge_time_us = min_t(s64, m->charge_time_us + elapsed_us, 600000000);
++		if (soc == last_soc)
++			m->catch_up_time_us = 0;
++	}
++	if (last_soc >= 0 && soc > last_soc && soc != 100) {
++		if (!m->charging) {
++			soc = last_soc;
++		} else if (m->catch_up_time_us > m->charge_time_us) {
++			int catch_up_s = DIV_ROUND_UP((int)m->catch_up_time_us, 1000000);
++			int charge_s = DIV_ROUND_UP((int)m->charge_time_us, 1000000);
++
++			soc = ((catch_up_s - charge_s) * last_soc +
++			       charge_s * soc) / catch_up_s;
++		}
++	}
++	if (last_soc >= 0 && m->after_resume) {
++		if (!m->recalc_on_resume || soc > m->suspend_soc)
++			soc = m->suspend_soc;
++		m->after_resume = false;
++	} else if (last_soc >= 0 && soc < last_soc && soc) {
++		m->report_down_step = !m->report_down_step;
++		soc = last_soc - m->report_down_step;
++	} else if (last_soc >= 0 && soc > last_soc && soc != 100) {
++		soc = last_soc + 1;
++	}
++	m->reported_soc = clamp(soc, 0, 100);
++	m->persist_soc = m->reported_soc;
++	m->report_us = now_us;
++	return m->reported_soc != last_soc;
++}
++
++static int v500_bms_display_soc(struct v500_stock_bms *m, int uv, bool charger_boot)
++{
++	int soc = v500_bms_scaled_soc(m->reported_soc, charger_boot);
++
++	if (!charger_boot) {
++		if (uv > 3150000) {
++			m->low_reports = 0;
++		} else if (uv < 3150000 && soc > 0) {
++			if (m->low_reports)
++				return 0;
++			m->low_reports++;
++		}
++		return soc;
++	}
++
++	if (uv <= 3650000 && m->logo_low) {
++		/*
++		 * The first rising low-voltage charge arms a fresh warm PON
++		 * epoch. Subsequent low reports count up to the Stock hold.
++		 */
++		if (m->logo_low == 1 && uv <= 3400000) {
++			soc = 0;
++		} else if (m->logo_low < 5) {
++			soc = 0;
++			if (m->logo_low == 1)
++				m->warm_pon_pending = true;
++			m->logo_low++;
++		} else {
++			soc = min(soc, 2);
++		}
++		m->reported_soc = soc;
++	} else {
++		m->logo_low = 0;
++	}
++	if (soc > 0 && soc <= 20)
++		soc--;
++	return soc;
++}
++
++#endif

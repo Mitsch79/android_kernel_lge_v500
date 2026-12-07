@@ -1,0 +1,257 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index c540ffcd2493e511a787dd4ce560e3f0770f1893..101fb126b3e21ac44e221450f5de702dea85a030 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -33,6 +33,8 @@
+ #define CHG_CTRL2 0x212
+ #define BAT_TEMP_DIS BIT(2)
+ #define CHG_CTRL3 0x216
++#define CHG_FAILED_CLEAR BIT(0)
++#define ATC_FAILED_CLEAR BIT(1)
+ #define USB_SUSPEND BIT(2)
+ #define AUTO_CHARGE BIT(7)
+ #define USB_LIMIT_REG 0x005
+@@ -91,6 +93,8 @@
+ #define STOCK_TEMP_LOGO_MS 10000
+ #define STOCK_TEMP_ANDROID_MS 30000
+ #define STOCK_TEMP_REDUCED_MA 325
++#define STOCK_HEARTBEAT_MS 60000
++#define STOCK_LOW_SOC_HEARTBEAT_MS 20000
+ 
+ enum { USB, PRESENT, TEMP_OK, CHARGER_HOT, VBAT_OV, FAILED,
+        FAST, TRICKLE, DONE, ATC_FAILED, VREG_OV, IRQ_COUNT };
+@@ -168,7 +172,9 @@ struct v500_battery {
+ 	int usb_trim_base, programmed_ma;
+ 	unsigned int full_input_ma;
+ 	bool auto_charging, gauge_initialized;
+-	bool bl_t10, timer_fault;
++	bool bl_t10;
++	bool charge_fail_vbus_valid, charge_fail_vbus;
++	unsigned long next_charge_heartbeat;
+ 	bool cell_thermal_sampled;
+ 	enum v500_cell_thermal cell_thermal;
+ 	unsigned long next_cell_thermal;
+@@ -265,6 +271,19 @@ static int checked_bits(struct regmap *map, unsigned int reg, u8 mask, u8 value)
+ 	return write_checked_bits(map, reg, mask, value, false);
+ }
+ 
++static void stock_clear_charge_failures(struct v500_battery *b)
++{
++	int ret;
++
++	/* AWIFI V20f/V30b issue two masked writes, in this order. The
++	 * clear bits are commands, so force both writes without readback.
++	 */
++	ret = regmap_write_bits(b->map, CHG_CTRL3, ATC_FAILED_CLEAR, ATC_FAILED_CLEAR);
++	ret |= regmap_write_bits(b->map, CHG_CTRL3, CHG_FAILED_CLEAR, CHG_FAILED_CLEAR);
++	if (ret)
++		dev_warn_ratelimited(b->dev, "PM8921 charge failure clear: %d\n", ret);
++}
++
+ static void stock_dcp_retry_trace(struct v500_battery *b, const char *event,
+ 				  const char *reason, int from_ma, int input_ma,
+ 				  unsigned int held_ms, int usbin_uv)
+@@ -569,6 +588,7 @@ static int stock_dcp_draw(struct v500_battery *b, const struct v500_reading *r,
+ 			  int ma, int mode_cap_ma)
+ {
+ 	bool charging = b->auto_charging && !b->charge_complete &&
++			!r->lines[FAILED] && !r->lines[ATC_FAILED] &&
+ 			(r->lines[FAST] || r->lines[TRICKLE]);
+ 	bool input_only = b->full_input_ma || b->cell_thermal == STOCK_TEMP_STOP ||
+ 			  r->thermal_restart;
+@@ -1360,7 +1380,7 @@ static enum v500_cell_thermal stock_cell_thermal(enum v500_cell_thermal state,
+ 	return normal ? STOCK_TEMP_NORMAL : state;
+ }
+ 
+-static void check_stock_cell_thermal(struct v500_battery *b,
++static bool check_stock_cell_thermal(struct v500_battery *b,
+ 				     struct v500_reading *r,
+ 				     bool charger_boot)
+ {
+@@ -1368,7 +1388,7 @@ static void check_stock_cell_thermal(struct v500_battery *b,
+ 
+ 	if (!b->bl_t10 || !b->active ||
+ 	    (b->cell_thermal_sampled && time_before(jiffies, b->next_cell_thermal)))
+-		return;
++		return false;
+ 
+ 	b->cell_thermal_sampled = true;
+ 	b->next_cell_thermal = jiffies + msecs_to_jiffies(charger_boot ?
+@@ -1378,6 +1398,7 @@ static void check_stock_cell_thermal(struct v500_battery *b,
+ 	if (old != b->cell_thermal)
+ 		dev_info(b->dev, "BL-T10 cell thermal: state=%d->%d temp=%d dC cell=%d uV\n",
+ 			 old, b->cell_thermal, r->temp, r->uv);
++	return true;
+ }
+ 
+ static int stock_thermal_health(const struct v500_battery *b,
+@@ -1405,7 +1426,7 @@ static int pack_health(const struct v500_battery *b, const struct v500_reading *
+ 		return POWER_SUPPLY_HEALTH_OVERHEAT;
+ 	if (!stock_temp && r->temp < 100)
+ 		return POWER_SUPPLY_HEALTH_COLD;
+-	if (r->lines[FAILED] || r->lines[ATC_FAILED] ||
++	if ((!b->bl_t10 && (r->lines[FAILED] || r->lines[ATC_FAILED])) ||
+ 	    (!stock_temp && !r->lines[TEMP_OK]))
+ 		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+ 	return POWER_SUPPLY_HEALTH_GOOD;
+@@ -1433,7 +1454,19 @@ static int sample_pack(struct v500_battery *b, struct v500_reading *r)
+ {
+ 	int i, ret, vreg;
+ 
+-	for (i = 0; i < IRQ_COUNT; i++) {
++	ret = irq_get_irqchip_state(b->irq[USB], IRQCHIP_STATE_LINE_LEVEL, &r->lines[USB]);
++	if (ret)
++		return ret;
++	if (b->bl_t10) {
++		/* The USB PHY owns USBIN_VALID. Use its physical level, not
++		 * USB configuration changes, to detect insertion and removal.
++		 */
++		if (b->charge_fail_vbus_valid && b->charge_fail_vbus != r->lines[USB])
++			stock_clear_charge_failures(b);
++		b->charge_fail_vbus_valid = true;
++		b->charge_fail_vbus = r->lines[USB];
++	}
++	for (i = PRESENT; i < IRQ_COUNT; i++) {
+ 		if (i == VREG_OV)
+ 			continue;
+ 		ret = irq_get_irqchip_state(b->irq[i], IRQCHIP_STATE_LINE_LEVEL, &r->lines[i]);
+@@ -1510,7 +1543,8 @@ static bool eoc_pack_healthy(const struct v500_battery *b,
+ 			     const struct v500_reading *r)
+ {
+ 	return b->active && r->health == POWER_SUPPLY_HEALTH_GOOD &&
+-	       r->board_valid && !b->timer_fault && !b->voltage_fault &&
++	       r->board_valid && !r->lines[FAILED] && !r->lines[ATC_FAILED] &&
++	       !b->voltage_fault &&
+ 	       b->cell_thermal != STOCK_TEMP_STOP;
+ }
+ 
+@@ -1726,16 +1760,11 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 		b->auto_charging = false;
+ 	}
+ 	if (b->bl_t10) {
+-		unsigned long events = xchg(&b->charge_events, 0);
+-		bool was_fault = b->timer_fault;
++		bool done_event = test_and_clear_bit(DONE, &b->charge_events);
+ 
+ 		if (!r->lines[USB]) {
+-			b->timer_fault = false;
+ 			b->full_gauge_pending = false;
+ 		} else {
+-			if (events & (BIT(FAILED) | BIT(ATC_FAILED)) ||
+-			    r->lines[FAILED] || r->lines[ATC_FAILED])
+-				b->timer_fault = true;
+ 			if (eoc_pack_healthy(b, r)) {
+ 				if (b->charge_complete) {
+ 					if (!b->full_gauge_pending && r->vbatdet_low) {
+@@ -1747,10 +1776,10 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 							return ret;
+ 					}
+ 				} else if (b->auto_charging &&
+-					   (r->lines[DONE] || (events & BIT(DONE)))) {
++					   (r->lines[DONE] || done_event)) {
+ 					b->charge_complete = EOC_DONE;
+ 					dev_info(b->dev, "charge end by PMIC DONE: level=%d event=%d\n",
+-						 r->lines[DONE], !!(events & BIT(DONE)));
++						 r->lines[DONE], done_event);
+ 				}
+ 			}
+ 		}
+@@ -1763,10 +1792,11 @@ static int apply_budget(struct v500_battery *b, struct v500_reading *r)
+ 			if (ret)
+ 				return ret;
+ 		}
+-		if (was_complete != b->charge_complete || was_fault != b->timer_fault)
++		if (was_complete != b->charge_complete)
+ 			dev_info(b->dev, "charge state: end=%d fault=%d events=%lx VBATDET_LOW=%d cell=%d uV\n",
+-				 b->charge_complete, b->timer_fault, events, r->vbatdet_low, r->uv);
+-		if ((!r->board_valid || b->timer_fault) && r->health == POWER_SUPPLY_HEALTH_GOOD)
++				 b->charge_complete, r->lines[FAILED] || r->lines[ATC_FAILED],
++				 done_event ? BIT(DONE) : 0UL, r->vbatdet_low, r->uv);
++		if (!r->board_valid && r->health == POWER_SUPPLY_HEALTH_GOOD)
+ 			r->health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+ 		if (r->board_valid) {
+ 			while (b->board_level < ARRAY_SIZE(reduce) &&
+@@ -1920,6 +1950,10 @@ static void sample_work(struct work_struct *work)
+ 	unsigned long now;
+ 	int ret;
+ 
++	if (b->bl_t10 && test_and_clear_bit(FAILED, &b->charge_events)) {
++		dev_info(b->dev, "PM8921 CHGFAIL interrupt\n");
++		stock_clear_charge_failures(b);
++	}
+ 	if (charger_boot && READ_ONCE(detected_source) != POWER_SUPPLY_USB_TYPE_DCP &&
+ 	    READ_ONCE(budget_ma) < 100)
+ 		inhibit(b);
+@@ -1930,9 +1964,17 @@ static void sample_work(struct work_struct *work)
+ 	if (!ret && b->charge_monitor && r.lines[USB])
+ 		__pm_wakeup_event(b->charge_monitor, 3 * POLL_MS);
+ 	if (!ret) {
++		bool thermal_checked, heartbeat_due = b->bl_t10 &&
++			time_after_eq(jiffies, b->next_charge_heartbeat);
++
+ 		/* Establish a thermal state before allowing the first AUTO write. */
+-		check_stock_cell_thermal(b, &r, charger_boot);
++		thermal_checked = check_stock_cell_thermal(b, &r, charger_boot);
+ 		ret = apply_budget(b, &r);
++		if (!ret && (thermal_checked || heartbeat_due))
++			stock_clear_charge_failures(b);
++		if (!ret && heartbeat_due)
++			b->next_charge_heartbeat = jiffies + msecs_to_jiffies(r.capacity <= 20 ?
++						STOCK_LOW_SOC_HEARTBEAT_MS : STOCK_HEARTBEAT_MS);
+ 	}
+ 	if (ret) {
+ 		b->charge_complete = was_complete;
+@@ -1967,7 +2009,7 @@ static void sample_work(struct work_struct *work)
+ 		dev_warn_ratelimited(b->dev, "PM8921 battery sample/control: %d\n", ret);
+ 	} else if (!r.lines[USB]) {
+ 		r.status = POWER_SUPPLY_STATUS_DISCHARGING;
+-	} else if (b->cell_thermal == STOCK_TEMP_STOP) {
++	} else if (b->cell_thermal == STOCK_TEMP_STOP || r.lines[FAILED] || r.lines[ATC_FAILED]) {
+ 		r.status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 	} else if (r.limit_ua && (b->charge_complete || (b->auto_charging && r.lines[DONE]))) {
+ 		r.status = POWER_SUPPLY_STATUS_FULL;
+@@ -2002,6 +2044,8 @@ static void sample_work(struct work_struct *work)
+ 			    b->next_taper_check - now : 1);
+ 	if (b->cell_thermal_sampled && time_after(b->next_cell_thermal, now))
+ 		delay = min(delay, b->next_cell_thermal - now);
++	if (b->bl_t10 && time_after(b->next_charge_heartbeat, now))
++		delay = min(delay, b->next_charge_heartbeat - now);
+ 	if (b->bl_t10 && b->bms.low_voltage)
+ 		delay = min(delay, msecs_to_jiffies(1000));
+ 	schedule_delayed_work(&b->work, delay);
+@@ -2317,8 +2361,6 @@ static irqreturn_t v500_charge_irq(int irq, void *data)
+ 		set_bit(DONE, &b->charge_events);
+ 	else if (irq == b->irq[FAILED])
+ 		set_bit(FAILED, &b->charge_events);
+-	else if (irq == b->irq[ATC_FAILED])
+-		set_bit(ATC_FAILED, &b->charge_events);
+ 	else
+ 		return IRQ_NONE;
+ 	spin_lock_irqsave(&budget_lock, flags);
+@@ -2488,6 +2530,9 @@ static int v500_probe(struct platform_device *pdev)
+ 		if (b->bms_batfet_irq < 0)
+ 			return dev_err_probe(dev, b->bms_batfet_irq, "BATFET level\n");
+ 		b->bms_usb_delta_uv = 1800;
++		ret = irq_set_irqchip_state(b->irq[ATC_FAILED], IRQCHIP_STATE_MASKED, true);
++		if (ret)
++			return dev_err_probe(dev, ret, "mask ATCFAIL in PM8921\n");
+ 	}
+ 	ret = irq_set_irqchip_state(b->irq[VREG_OV], IRQCHIP_STATE_MASKED, true);
+ 	if (ret)
+@@ -2498,6 +2543,7 @@ static int v500_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret, "CCADC gain trim\n");
+ 	mutex_init(&b->lock);
+ 	INIT_DELAYED_WORK(&b->work, sample_work);
++	b->next_charge_heartbeat = jiffies + msecs_to_jiffies(STOCK_HEARTBEAT_MS);
+ 	b->error = -ENODATA;
+ 	cfg.drv_data = b;
+ 	b->battery = devm_power_supply_register(dev, &battery_desc, &cfg);
+@@ -2511,7 +2557,7 @@ static int v500_probe(struct platform_device *pdev)
+ 		of_device_is_compatible(dev->parent->of_node, "qcom,pm8921") &&
+ 		of_property_read_bool(dev->of_node, "lge,v500-pm8921-buck-clock-witness");
+ 	for (i = 0; i < IRQ_COUNT; i++) {
+-		if (!b->bl_t10 || (i != DONE && i != FAILED && i != ATC_FAILED))
++		if (!b->bl_t10 || (i != DONE && i != FAILED))
+ 			continue;
+ 		ret = devm_request_threaded_irq(dev, b->irq[i], NULL, v500_charge_irq,
+ 						IRQF_ONESHOT, irq_names[i], b);

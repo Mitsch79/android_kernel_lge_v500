@@ -13,3 +13,8 @@
 13-awifi-pm8921-vreg-mask.patch
 14-awifi-stock-dcp-charge.patch
 15-awifi-stock-dcp-retry.patch
+16-awifi-stock-eoc-bms.patch
+17-awifi-stock-parity.patch
+18-awifi-stock-chgfail.patch
+19-awifi-stock-bms-fsm.patch
+20-awifi-stock-dcp-peak-rearm.patch

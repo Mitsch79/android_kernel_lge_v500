@@ -1,0 +1,53 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index d098e610e84454872939e0772c8c33731cd376be..d432ee2101dc124b313b341770f185ad8e061722 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -81,7 +81,6 @@
+ #define DCP_SETTLE_MS 100
+ #define DCP_RETRY_MS 300000
+ #define DCP_RETRY_MAX_GAP_MS 3000
+-#define DCP_RETRY_USBIN_UV 4550000
+ #define DCP_MIN_MA 500
+ #define DCP_OFFMODE_MAX_MA 1300
+ #define DCP_NORMAL_MAX_MA 1500
+@@ -552,8 +551,8 @@
+ 		reset_dcp_retry(b, "ineligible", sample_uv);
+ 		return 0;
+ 	}
+-	if (sample_uv < DCP_RETRY_USBIN_UV) {
+-		reset_dcp_retry(b, "hysteresis", sample_uv);
++	if (sample_uv < USB_COLLAPSE_UV) {
++		reset_dcp_retry(b, "low-usbin", sample_uv);
+ 		return 0;
+ 	}
+ 
+@@ -626,8 +625,8 @@
+ 		}
+ 		return ret;
+ 	}
+-	if (b->dcp_retry_ma && (!retry_eligible || r->usbin_uv < DCP_RETRY_USBIN_UV))
+-		reset_dcp_retry(b, retry_eligible ? "hysteresis" : "ineligible", r->usbin_uv);
++	if (b->dcp_retry_ma && (!retry_eligible || r->usbin_uv < USB_COLLAPSE_UV))
++		reset_dcp_retry(b, retry_eligible ? "low-usbin" : "ineligible", r->usbin_uv);
+ 	if (b->dcp_phase == DCP_IDLE) {
+ 		if (!charging && !input_only)
+ 			return 0;
+@@ -648,8 +647,7 @@
+ 	/* AWIFI writes the next trim/code first, then waits for a new ADC
+ 	 * conversion under load. A prior or early sample cannot decide sag.
+ 	 */
+-	if (!settled && !b->dcp_sag && charging && !b->board_level &&
+-	    b->dcp_peak_ma != mode_cap_ma && i < cap) {
++	if (!settled && !b->dcp_sag && charging && !b->board_level && i < cap) {
+ 		ret = stock_dcp_step(b, r, i + 1, mode_cap_ma, "raise");
+ 		if (ret)
+ 			return ret;
+@@ -678,7 +676,7 @@
+ 	if (retry_probe) {
+ 		b->dcp_retry_probe = false;
+ 		stock_dcp_retry_trace(b, "settled",
+-				      retry_eligible && sample_uv >= DCP_RETRY_USBIN_UV ?
++				      retry_eligible ?
+ 					"healthy" : "hold",
+ 				      usb_steps[i - 1].ma, b->programmed_ma, 0, sample_uv);
+ 	}

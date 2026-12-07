@@ -1,0 +1,37 @@
+diff --git a/drivers/power/supply/v500-battery.c b/drivers/power/supply/v500-battery.c
+index 101fb126b3e21ac44e221450f5de702dea85a030..d098e610e84454872939e0772c8c33731cd376be 100644
+--- a/drivers/power/supply/v500-battery.c
++++ b/drivers/power/supply/v500-battery.c
+@@ -30,6 +30,7 @@
+ #define CHG_BUCK_CLOCK 0x00d
+ #define CHG_CTRL 0x204
+ #define CHG_TEST 0x206
++#define CHG_FSM_CAPTURE 0xc2
+ #define CHG_CTRL2 0x212
+ #define BAT_TEMP_DIS BIT(2)
+ #define CHG_CTRL3 0x216
+@@ -1213,9 +1214,13 @@
+ 	if (!r->lines[USB] || b->charge_complete) {
+ 		charging = false;
+ 	} else {
+-		fsm = read_captured_fsm(b);
+-		if (fsm < 0)
++		fsm = regmap_write(b->map, CHG_TEST, CHG_FSM_CAPTURE);
++		if (!fsm)
++			fsm = read_captured_fsm(b);
++		if (fsm < 0) {
++			dev_warn_ratelimited(b->dev, "PM8921 charger FSM sample: %d\n", fsm);
+ 			return;
++		}
+ 		/* AWIFI bms_notify_check(): ATC 2A/2B, ON_CHG+BAT, FAST, TRKL. */
+ 		charging = fsm == 2 || fsm == 18 || fsm == 6 || fsm == 7 || fsm == 8;
+ 	}
+@@ -1826,7 +1831,7 @@
+ 	} else if (b->active && !b->voltage_fault && r->health == POWER_SUPPLY_HEALTH_OVERVOLTAGE) {
+ 		int limit = b->programmed_ma;
+ 		bool charging = b->auto_charging;
+-		int fsm = regmap_write(b->map, CHG_TEST, 0xc2);
++		int fsm = regmap_write(b->map, CHG_TEST, CHG_FSM_CAPTURE);
+ 
+ 		b->voltage_fault = true;
+ 		ret = inhibit(b);
