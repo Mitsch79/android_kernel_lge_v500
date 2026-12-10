@@ -35,7 +35,20 @@ def firmware_contents(name, firmware_dir):
     return content
 
 
+def peripheral_firmware(directory, source=None):
+    for row in (PORT / "peripheral-firmware.sha256").read_text().splitlines():
+        digest, name = row.split()
+        destination = directory / "firmware" / name
+        data = ((source / name) if source else destination).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"V500 peripheral firmware mismatch: {name}")
+        if source:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+
+
 def verify(directory):
+    peripheral_firmware(directory)
     tree = (PORT / "kernel.tree").read_text().strip()
     if git(directory, "rev-parse", "HEAD") != ACK or git(directory, "write-tree") != tree:
         raise ValueError(f"{directory} contains a different kernel checkout")
@@ -50,6 +63,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--android-top", type=Path, default=Path.cwd())
     parser.add_argument("--firmware-dir", type=Path, help="optional offline directory with both public a300*.fw files")
+    parser.add_argument("--peripheral-firmware-dir", type=Path, help="directory with the verified V500 peripheral firmware set")
     args = parser.parse_args()
     top = args.android_top.resolve()
     upstream = top / "kernel/google/android14-6.1"
@@ -75,6 +89,7 @@ def main():
             fw.mkdir(parents=True, exist_ok=True)
             for name in FIRMWARE_SHA256:
                 (fw / name).write_bytes(firmware_contents(name, args.firmware_dir))
+            peripheral_firmware(source, args.peripheral_firmware_dir)
             verify(source)
             source.rename(target)
     print(f"Prepared {target}")
