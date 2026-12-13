@@ -85,3 +85,27 @@ The boot packer expects a matching LG V500 reference boot image, the 14.1 tree's
 The default M6 boot uses the V500 recovery timer. For a manual GUI session, set `V500_M6_MANUAL_SESSION=1` when building the LineageOS 21 boot image. After the loop devices are ready, an initramfs helper takes over the hardware watchdog and feeds it while the battery reports good health, a charge of at least 30% and a temperature from 10 to below 42 °C. The session has no elapsed-time cutoff. The tested GUI profile uses `V500_USB_CHARGING=0`.
 
 The export includes its SHA-256 list, effective kernel configuration and device tree. M6 staging uses separate ext4 test images.
+
+## V500 Wi-Fi on the physical product
+
+Patch 22 builds the WCN3660 Prima 3.2.7.47 driver into the kernel. It includes
+the LG DXE data path, Riva, SMD, WCNSS calibration, the 6.1 notifier adapter,
+Android P2P device mapping and scan cancellation during interface shutdown.
+The source is derived from LineageOS/android_kernel_lge_v500 at
+`f7fd12fc79427d61ccdb8204674775321b36ed64` with the AWIFI Prima maintenance
+changes through `386aad263c383fe56912413e98d190b483bc75f1`. The two bundled
+firmware_bin samples are excluded. The build uses external LG firmware.
+
+Add these files from V500 V30b to the existing peripheral firmware directory.
+
+| Source in the LG system image | Path below V500_PERIPHERAL_FIRMWARE_DIR |
+| --- | --- |
+| etc/wifi/WCNSS_qcom_cfg.ini | wlan/prima/WCNSS_qcom_cfg.ini |
+| etc/firmware/wlan/prima/WCNSS_cfg.dat | wlan/prima/WCNSS_cfg.dat |
+| etc/firmware/wlan/prima/WCNSS_qcom_wlan_nv_init.bin | wlan/prima/WCNSS_qcom_wlan_nv.bin |
+
+The [firmware inventory](product/peripheral-firmware.sha256) pins the inputs.
+Use a fresh prepared kernel directory when updating from an earlier tree.
+The stock ACK checkout is left intact. CPU idle and timer selection are
+independent of this patch. Wi-Fi still needs long-duration, suspend/resume
+and peer-to-peer validation on hardware.
