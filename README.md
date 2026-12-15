@@ -109,3 +109,15 @@ Use a fresh prepared kernel directory when updating from an earlier tree.
 The stock ACK checkout is left intact. CPU idle and timer selection are
 independent of this patch. Wi-Fi still needs long-duration, suspend/resume
 and peer-to-peer validation on hardware.
+
+## Thermal control and fabric votes for V500
+
+Patches 23–27 extend the same physical product. The shared TSENS interrupt
+queues work for all enabled channels. Each sensor uses its LG calibration.
+The CPU threshold remains 75 °C. Riva holds its PIL CXO during startup.
+DGT supplies the per-core events with normal CPU idle enabled.
+
+Krait, L2, MDP4 and the APQ8064 bus clients now request the bandwidth
+they need. The RPM driver manages AFAB, SFAB, MMFAB and EBI1 in both
+contexts. An idle A320 can release its bandwidth even if the existing
+power-down interlock retains the GPU. Keep the patch order in product/series.
