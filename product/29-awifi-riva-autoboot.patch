@@ -1,0 +1,12 @@
+diff --git a/arch/arm/boot/dts/qcom-apq8064-lg-v500.dts b/arch/arm/boot/dts/qcom-apq8064-lg-v500.dts
+index 03e0dc30d8df85258c79134c22312023ecd06706..461043c41b13bfdb89a095f3659f3df704f20fdd 100644
+--- a/arch/arm/boot/dts/qcom-apq8064-lg-v500.dts
++++ b/arch/arm/boot/dts/qcom-apq8064-lg-v500.dts
+@@ -194,7 +194,6 @@ rmtfs@8ff00000 {
+ 
+ 
+ &riva {
+-	lge,manual-riva-start;
+ 	clocks = <&rpmcc RPM_CXO_CLK>;
+ 	clock-names = "cxo";
+ };
