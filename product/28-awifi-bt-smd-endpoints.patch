@@ -1,0 +1,103 @@
+diff --git a/drivers/bluetooth/btqcomsmd.c b/drivers/bluetooth/btqcomsmd.c
+index 11c7e04bf3947e37039e32cbe234b9cabec2e6e6..35beb2a330bb7564ab842c3d991b66f781381987 100644
+--- a/drivers/bluetooth/btqcomsmd.c
++++ b/drivers/bluetooth/btqcomsmd.c
+@@ -150,23 +150,12 @@ static int btqcomsmd_probe(struct platform_device *pdev)
+ 
+ 	wcnss = dev_get_drvdata(pdev->dev.parent);
+ 
+-	btq->acl_channel = qcom_wcnss_open_channel(wcnss, "APPS_RIVA_BT_ACL",
+-						   btqcomsmd_acl_callback, btq);
+-	if (IS_ERR(btq->acl_channel))
+-		return PTR_ERR(btq->acl_channel);
+-
+-	btq->cmd_channel = qcom_wcnss_open_channel(wcnss, "APPS_RIVA_BT_CMD",
+-						   btqcomsmd_cmd_callback, btq);
+-	if (IS_ERR(btq->cmd_channel)) {
+-		ret = PTR_ERR(btq->cmd_channel);
+-		goto destroy_acl_channel;
+-	}
+-
++	/* SMD can deliver a frame while the second channel is being
++	 * opened. Keep hdev valid for the entire endpoint lifetime.
++	 */
+ 	hdev = hci_alloc_dev();
+-	if (!hdev) {
+-		ret = -ENOMEM;
+-		goto destroy_cmd_channel;
+-	}
++	if (!hdev)
++		return -ENOMEM;
+ 
+ 	hci_set_drvdata(hdev, btq);
+ 	btq->hdev = hdev;
+@@ -179,20 +168,41 @@ static int btqcomsmd_probe(struct platform_device *pdev)
+ 	hdev->setup = btqcomsmd_setup;
+ 	hdev->set_bdaddr = btqcomsmd_set_bdaddr;
+ 
++	/* rpmsg_create_ept() returns NULL on timeout or a busy channel.
++	 * Publish the HCI controller only after both endpoints exist.
++	 */
++	btq->acl_channel = qcom_wcnss_open_channel(wcnss, "APPS_RIVA_BT_ACL",
++						   btqcomsmd_acl_callback, btq);
++	if (IS_ERR_OR_NULL(btq->acl_channel)) {
++		ret = dev_err_probe(&pdev->dev, btq->acl_channel ?
++				    PTR_ERR(btq->acl_channel) : -ENODEV,
++				    "cannot open Riva Bluetooth ACL channel\n");
++		goto hci_free_dev;
++	}
++
++	btq->cmd_channel = qcom_wcnss_open_channel(wcnss, "APPS_RIVA_BT_CMD",
++						   btqcomsmd_cmd_callback, btq);
++	if (IS_ERR_OR_NULL(btq->cmd_channel)) {
++		ret = dev_err_probe(&pdev->dev, btq->cmd_channel ?
++				    PTR_ERR(btq->cmd_channel) : -ENODEV,
++				    "cannot open Riva Bluetooth command channel\n");
++		goto destroy_acl_channel;
++	}
++
+ 	ret = hci_register_dev(hdev);
+ 	if (ret < 0)
+-		goto hci_free_dev;
++		goto destroy_cmd_channel;
+ 
+ 	platform_set_drvdata(pdev, btq);
+ 
+ 	return 0;
+ 
+-hci_free_dev:
+-	hci_free_dev(hdev);
+ destroy_cmd_channel:
+ 	rpmsg_destroy_ept(btq->cmd_channel);
+ destroy_acl_channel:
+ 	rpmsg_destroy_ept(btq->acl_channel);
++hci_free_dev:
++	hci_free_dev(hdev);
+ 
+ 	return ret;
+ }
+@@ -202,10 +212,10 @@ static int btqcomsmd_remove(struct platform_device *pdev)
+ 	struct btqcomsmd *btq = platform_get_drvdata(pdev);
+ 
+ 	hci_unregister_dev(btq->hdev);
+-	hci_free_dev(btq->hdev);
+ 
+ 	rpmsg_destroy_ept(btq->cmd_channel);
+ 	rpmsg_destroy_ept(btq->acl_channel);
++	hci_free_dev(btq->hdev);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index a31c7fe6832c367d87338cb5d454802bec7fa0f2..5d0145be79b7b4f46c0613d8db1796df1a008f12 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -914,7 +914,7 @@ static struct rpmsg_endpoint *qcom_smd_create_ept(struct rpmsg_device *rpdev,
+ 	ret = wait_event_interruptible_timeout(edge->new_channel_event,
+ 			(channel = qcom_smd_find_channel(edge, name)) != NULL,
+ 			HZ);
+-	if (!ret)
++	if (ret <= 0)
+ 		return NULL;
+ 
+ 	if (channel->state != SMD_CHANNEL_CLOSED) {

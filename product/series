@@ -25,3 +25,4 @@
 25-awifi-krait-active-dvfs.patch
 26-awifi-mdp4-lg-bandwidth.patch
 27-awifi-fabric-lg.patch
+28-awifi-bt-smd-endpoints.patch
