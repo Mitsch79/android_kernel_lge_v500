@@ -1,0 +1,670 @@
+diff --git a/drivers/clk/qcom/krait-cc.c b/drivers/clk/qcom/krait-cc.c
+index b97ca7cd078725dc048e293aef3351484cc265dc..a3db5c6b45d9c736ac4d9ca7f649456f0e984062 100644
+--- a/drivers/clk/qcom/krait-cc.c
++++ b/drivers/clk/qcom/krait-cc.c
+@@ -1,12 +1,15 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2018, The Linux Foundation. All rights reserved.
+ 
++#include <linux/soc/qcom/v500-dvfs.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/err.h>
+ #include <linux/io.h>
++#include <linux/regmap.h>
++#include <linux/of_platform.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/clk.h>
+@@ -337,7 +340,14 @@ struct v500_standby_policy {
+ 	struct freq_qos_request cap;
+ };
+ 
++#include "v500-active-plan.h"
++
+ struct v500_standby_ebi {
++	struct device *dev;
++	struct regulator *mem, *dig;
++	enum v500_level level;
++	unsigned int visits[3];
++	bool verified, paused, disabled, blocked;
+ 	struct clk **clks;
+ 	struct clk *ebi;
+ 	unsigned long awake_l2;
+@@ -800,17 +810,20 @@ static void v500_standby_complete(struct device *dev)
+ 		 standby->unverified_cpus, ret);
+ }
+ 
++#include "v500-active.h"
++
+ static const struct dev_pm_ops v500_standby_ebi_pm_ops = {
+-	.prepare = v500_standby_prepare,
++	.prepare = v500_dvfs_prepare,
+ 	.suspend_late = v500_standby_suspend_late,
+ 	.resume_early = v500_standby_restore,
+-	.complete = v500_standby_complete,
++	.complete = v500_dvfs_complete,
+ };
+ 
+ #define V500_STANDBY_EBI_PM_OPS (&v500_standby_ebi_pm_ops)
+ 
+ static int v500_standby_ebi_register(struct device *dev, struct clk **clks,
+-				     struct clk *ebi, unsigned long l2_rate)
++				     struct clk *ebi, unsigned long l2_rate,
++				     struct regulator *mem, struct regulator *dig)
+ {
+ 	struct v500_standby_ebi *standby;
+ 
+@@ -820,14 +833,22 @@ static int v500_standby_ebi_register(struct device *dev, struct clk **clks,
+ 	standby->clks = clks;
+ 	standby->ebi = ebi;
+ 	standby->awake_l2 = l2_rate;
++	standby->level = V500_HIGH;
++	standby->dev = dev;
++	standby->mem = mem;
++	standby->dig = dig;
+ 	dev_set_drvdata(dev, standby);
+-	return 0;
++	mutex_lock(&v500_rates_lock);
++	v500_active = standby;
++	mutex_unlock(&v500_rates_lock);
++	return devm_add_action_or_reset(dev, v500_detach, standby);
+ }
+ #else
+ #define V500_STANDBY_EBI_PM_OPS NULL
+ 
+ static int v500_standby_ebi_register(struct device *dev, struct clk **clks,
+-				     struct clk *ebi, unsigned long l2_rate)
++				     struct clk *ebi, unsigned long l2_rate,
++				     struct regulator *mem, struct regulator *dig)
+ {
+ 	return 0;
+ }
+@@ -845,13 +866,14 @@ static int krait_cc_probe(struct platform_device *pdev)
+ 
+ 	bool v500 = of_device_is_compatible(dev->of_node, "lg,v500-krait-cc");
+ 	unsigned long l2_rate;
++	struct regulator *mem, *dig;
+ 	int ret;
+ 
+ 	if (v500) {
+ 		ret = v500_l2_rate(dev, &l2_rate);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "Krait speed bin\n");
+-		ret = v500_prepare_krait(dev, &ebi);
++		ret = v500_prepare_krait(dev, &ebi, &mem, &dig);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "Krait supplies and clock parents\n");
+ 	}
+@@ -940,7 +962,7 @@ static int krait_cc_probe(struct platform_device *pdev)
+ 		ret = clk_set_rate(l2_pri_mux_clk, l2_rate);
+ 		if (ret || clk_get_rate(l2_pri_mux_clk) != l2_rate)
+ 			return dev_err_probe(dev, ret ?: -EIO, "L2 clock rate\n");
+-		ret = v500_standby_ebi_register(dev, clks, ebi, l2_rate);
++		ret = v500_standby_ebi_register(dev, clks, ebi, l2_rate, mem, dig);
+ 		if (ret)
+ 			dev_warn(dev, "V500 standby EBI1 setup failed: %d\n", ret);
+ 	}
+diff --git a/drivers/clk/qcom/v500-active-plan.h b/drivers/clk/qcom/v500-active-plan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c9c3718dfb8d05cb20ef259cc26fee3bde2cd78
+--- /dev/null
++++ b/drivers/clk/qcom/v500-active-plan.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* LG AWIFI normal acpuclock-8064.c tables: maximum of the four CPU votes.
++ * Levels 0, 5 and 14/15. Units are Hz and microvolts. The active voltage
++ * request is a floor, leaving USB, Riva and other consumers their own votes.
++ */
++enum v500_level { V500_LOW, V500_MID, V500_HIGH };
++
++static enum v500_level v500_vote(unsigned long rate)
++{
++	if (rate == 384000000)
++		return V500_LOW;
++	if (rate >= 486000000 && rate <= 1026000000 &&
++	    (rate - 486000000) % 108000000 == 0)
++		return V500_MID;
++	/* Unknown, intermediate or absent clock: retain all peak resources. */
++	return V500_HIGH;
++}
++
++static unsigned long v500_l2_hz(enum v500_level level, unsigned long peak)
++{
++	return level == V500_LOW ? 384000000 :
++	       level == V500_MID ? 648000000 : peak;
++}
++
++static unsigned long v500_ebi_hz(enum v500_level level)
++{
++	return level == V500_LOW ? 133000000 :
++	       level == V500_MID ? 400000000 : 533000000;
++}
++
++static unsigned int v500_floor_uv(enum v500_level level)
++{
++	return level == V500_HIGH ? 1150000 : 1050000;
++}
+diff --git a/drivers/clk/qcom/v500-active.h b/drivers/clk/qcom/v500-active.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..81cbb1009e31c1ebb6c1809c602f65459e4084a3
+--- /dev/null
++++ b/drivers/clk/qcom/v500-active.h
+@@ -0,0 +1,336 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* LG pm8921-core.c: S3_CTRL and L24_CTRL. Only read their control
++ * registers. Never select a test bank or write a PMIC register here.
++ * On AWIFI both use 750 mV + 12.5 mV * code in the active range.
++ * RPM status words 35/93 can be zero even while EBI1 status is valid.
++ */
++static int v500_pmic_read(unsigned int *dig, unsigned int *mem)
++{
++	struct device_node *node;
++	struct platform_device *pdev;
++	struct regmap *map;
++	unsigned int s3, l24;
++	int ret = -EAGAIN;
++
++	node = of_find_compatible_node(NULL, NULL, "qcom,pm8921");
++	if (!node)
++		return -ENODEV;
++	pdev = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!pdev)
++		return -ENODEV;
++	if (!device_trylock(&pdev->dev))
++		goto put;
++	map = dev_get_regmap(&pdev->dev, NULL);
++	if (!map || !pdev->dev.driver)
++		goto unlock;
++	ret = regmap_read(map, 0x1e0, &s3);
++	if (!ret)
++		ret = regmap_read(map, 0x0dc, &l24);
++	if (!ret) {
++		*dig = 750000 + 12500 * (s3 & 0x3f);
++		*mem = 750000 + 12500 * (l24 & 0x3f);
++		if ((s3 & 0xc0) != 0x80 || (l24 & 0xc0) != 0x80 ||
++		    *mem > 1150000 || *dig > 1150000 ||
++		    *mem < 1050000 || *dig < 1050000)
++			ret = -ERANGE;
++	}
++unlock:
++	device_unlock(&pdev->dev);
++put:
++	put_device(&pdev->dev);
++	return ret;
++}
++
++/* V500 normal, active-state DVFS only. One lock for all four independent
++ * cpufreq-dt policies. Never take another policy's rwsem here. The PM code
++ * owns EBI and L2 exclusively between prepare and complete.
++ */
++static DEFINE_MUTEX(v500_rates_lock);
++static struct v500_standby_ebi *v500_active;
++
++static enum v500_level v500_observed(struct v500_standby_ebi *s)
++{
++	enum v500_level level = V500_LOW;
++	unsigned int i;
++
++	for (i = 0; i < 4; ++i) {
++		unsigned long rate = clk_get_rate(s->clks[i]);
++
++		level = max(level, v500_vote(rate));
++	}
++	return level;
++}
++
++static int v500_check_rails(unsigned int min_dig, unsigned int min_mem)
++{
++	unsigned int dig = 0, mem = 0;
++	int i, ret = -EIO;
++
++	for (i = 0; i < 5; i++) {
++		ret = v500_pmic_read(&dig, &mem);
++		if (!ret && mem >= dig && dig >= min_dig && mem >= min_mem)
++			return 0;
++		usleep_range(100, 160);
++	}
++	return ret ?: -ERANGE;
++}
++
++/* Always use regulator votes, including when another consumer requests
++ * more. After an uncertain failure force the provider to replay the high
++ * request. A cached regulator_get_voltage() cannot prove the hardware state.
++ */
++static int v500_set_rail(struct v500_standby_ebi *s, bool mem, int uv, bool replay)
++{
++	struct regulator *rail = mem ? s->mem : s->dig;
++	int ret;
++
++	ret = regulator_set_voltage(rail, uv, 1150000);
++	if (!ret && replay)
++		ret = v500_reassert_peak(s->dev, rail, mem);
++	if (ret)
++		return ret;
++	if (mem && uv == 1150000)
++		return v500_check_rails(1050000, 1150000);
++	if (mem)
++		return v500_check_rails(1050000, 1050000);
++	return v500_check_rails(uv, 1150000);
++}
++
++/* CCF can coalesce identical requests. Explicitly confirm the active
++ * bandwidth vote and allow higher effective rates from other masters.
++ */
++static int v500_bus(struct v500_standby_ebi *s, unsigned long hz)
++{
++	unsigned long status = 0, effective;
++	int ret, i;
++
++	ret = clk_set_min_rate(s->ebi, hz);
++	if (!ret)
++		ret = clk_set_rate(s->ebi, hz);
++	if (ret)
++		return ret;
++	/* MDP4 and Krait use the same active clock. The CCF floor is
++	 * the highest minimum requested by any consumer, e.g. 533 MHz
++	 * for the active display. Confirm that aggregate with RPM.
++	 */
++	effective = clk_get_rate(s->ebi);
++	if (effective < hz || effective > v500_ebi_hz(V500_HIGH)) {
++		dev_err(s->dev, "V500DV EBI rate=%lu min=%lu\n", effective, hz);
++		return -ERANGE;
++	}
++	ret = clk_rpm_v500_ebi1_confirm(effective);
++	if (ret)
++		return ret;
++	for (i = 0; i < 5; i++) {
++		u32 dig, mem, khz;
++
++		ret = qcom_rpm_v500_krait_snapshot(&dig, &mem, &khz);
++		if (!ret) {
++			status = khz;
++			if (status >= effective / 1000)
++				return 0;
++		}
++		usleep_range(100, 160);
++	}
++	return ret ?: -ERANGE;
++}
++
++static int v500_cache(struct v500_standby_ebi *s, unsigned long hz)
++{
++	u32 mux;
++	int ret = clk_set_rate(s->clks[4], hz);
++
++	if (ret)
++		return ret;
++	mux = krait_get_l2_indirect_reg(V500_STANDBY_L2_MUX);
++	if (clk_get_rate(s->clks[4]) != hz) {
++		dev_err(s->dev, "V500DV L2 rate=%lu expected=%lu\n",
++			clk_get_rate(s->clks[4]), hz);
++		return -ERANGE;
++	}
++	if (hz == V500_STANDBY_L2_HZ)
++		return (mux & V500_STANDBY_L2_SRC) == V500_STANDBY_L2_PLL8 ? 0 : -EIO;
++	return (mux & V500_STANDBY_L2_PRIMARY) == V500_STANDBY_L2_HFPLL ? 0 : -EIO;
++}
++
++/* Raise prerequisites before cpufreq-dt may raise a core. On the way
++ * down, reduce the shared clocks only after the actual core clocks have
++ * fallen. Decrease DIG before MEM, and keep MEM high on a higher DIG vote.
++ */
++static int v500_transition(struct v500_standby_ebi *s, enum v500_level to,
++			   bool replay)
++{
++	unsigned long ebi = v500_ebi_hz(to);
++	unsigned long l2 = v500_l2_hz(to, s->awake_l2);
++	unsigned int dig = 0, mem = 0;
++	unsigned int uv = v500_floor_uv(to);
++	bool up = to > s->level || replay;
++	int ret;
++
++	if (!replay && to == s->level)
++		return 0;
++	if (up && to == V500_HIGH) {
++		ret = v500_set_rail(s, true, uv, replay);
++		if (ret)
++			return ret;
++		ret = v500_set_rail(s, false, uv, replay);
++		if (ret)
++			return ret;
++	}
++	if (up) {
++		ret = v500_bus(s, ebi);
++		if (!ret)
++			ret = v500_cache(s, l2);
++	} else {
++		ret = v500_cache(s, l2);
++		if (!ret)
++			ret = v500_bus(s, ebi);
++	}
++	if (ret)
++		return ret;
++	if (!up && s->level == V500_HIGH) {
++		ret = v500_set_rail(s, false, uv, false);
++		if (ret)
++			return ret;
++		ret = v500_pmic_read(&dig, &mem);
++		if (ret)
++			return ret;
++		if (dig == uv) {
++			ret = v500_set_rail(s, true, uv, false);
++			if (ret)
++				return ret;
++		}
++	}
++	s->level = to;
++	s->visits[to]++;
++	return 0;
++}
++
++static int v500_peak_recovery(struct v500_standby_ebi *s, int cause)
++{
++	int ret;
++
++	s->disabled = true;
++	ret = v500_transition(s, V500_HIGH, true);
++	s->blocked = !!ret;
++	dev_err_ratelimited(s->dev, "V500DV transition %d, peak replay %d\n", cause, ret);
++	return ret;
++}
++
++int v500_krait_target(struct device *cpu, unsigned long hz)
++{
++	struct v500_standby_ebi *s;
++	enum v500_level before, need, after;
++	int ret;
++
++	mutex_lock(&v500_rates_lock);
++	s = v500_active;
++	if (!s || s->paused || v500_charger_active())
++		goto ordinary;
++	if (s->blocked) {
++		ret = v500_peak_recovery(s, -EIO);
++		if (ret)
++			goto out;
++	}
++	if (s->disabled)
++		goto ordinary;
++	/* Start only after a stable stock peak readback on this PMIC. */
++	if (!s->verified) {
++		unsigned int dig, mem;
++
++		if (system_state != SYSTEM_RUNNING ||
++		    v500_pmic_read(&dig, &mem) || dig != 1150000 || mem != 1150000)
++			goto ordinary;
++		s->verified = true;
++		dev_info(s->dev, "V500DV active on verified S3 and L24\n");
++	}
++	before = v500_observed(s);
++	need = max(before, v500_vote(hz));
++	if (need > s->level) {
++		ret = v500_transition(s, need, false);
++		if (ret && v500_peak_recovery(s, ret))
++			goto out;
++	}
++
++	ret = dev_pm_opp_set_rate(cpu, hz);
++	if (ret || s->disabled)
++		goto out;
++	after = v500_observed(s);
++	if (after < s->level) {
++		int err = v500_transition(s, after, false);
++
++		/* The requested CPU clock has already been applied. Do not
++		 * report a fictitious failure and desynchronise cpufreq.
++		 */
++		if (err)
++			v500_peak_recovery(s, err);
++	}
++	goto out;
++ordinary:
++	ret = dev_pm_opp_set_rate(cpu, hz);
++out:
++	mutex_unlock(&v500_rates_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(v500_krait_target);
++
++static int v500_dvfs_prepare(struct device *dev)
++{
++	struct v500_standby_ebi *s = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!s)
++		return v500_standby_prepare(dev);
++	/* Enter the original PM code with its original peak resources.
++	 * Do not hold this lock across the CPU caps or hotplug operations.
++	 */
++	mutex_lock(&v500_rates_lock);
++	if (!s->paused && (s->blocked || s->level != V500_HIGH)) {
++		ret = v500_transition(s, V500_HIGH, s->blocked);
++		if (ret)
++			ret = v500_peak_recovery(s, ret);
++		else
++			s->blocked = false;
++	}
++	if (!ret)
++		s->paused = true;
++	mutex_unlock(&v500_rates_lock);
++	if (ret)
++		return ret;
++	ret = v500_standby_prepare(dev);
++	if (ret && !s->recovery_hold && !s->reduced) {
++		mutex_lock(&v500_rates_lock);
++		s->paused = false;
++		mutex_unlock(&v500_rates_lock);
++	}
++	return ret;
++}
++
++static void v500_dvfs_complete(struct device *dev)
++{
++	struct v500_standby_ebi *s = dev_get_drvdata(dev);
++
++	v500_standby_complete(dev);
++	if (!s)
++		return;
++	mutex_lock(&v500_rates_lock);
++	if (!s->recovery_hold && !s->reduced) {
++		s->paused = false;
++		s->verified = false;
++	}
++	mutex_unlock(&v500_rates_lock);
++}
++
++static void v500_detach(void *data)
++{
++	struct v500_standby_ebi *s = data;
++
++	mutex_lock(&v500_rates_lock);
++	if (v500_active == s) {
++		if (!s->paused && (s->blocked || s->level != V500_HIGH))
++			v500_peak_recovery(s, -ENODEV);
++		v500_active = NULL;
++	}
++	mutex_unlock(&v500_rates_lock);
++}
+diff --git a/drivers/clk/qcom/v500-krait-power.h b/drivers/clk/qcom/v500-krait-power.h
+index 303b35dbf934bb4ddf256827d00ee8ea2bf6d778..4514a12d1f23e618f16a17052ac4491f33d6fa1b 100644
+--- a/drivers/clk/qcom/v500-krait-power.h
++++ b/drivers/clk/qcom/v500-krait-power.h
+@@ -29,10 +29,11 @@ static int v500_l2_rate(struct device *dev, unsigned long *rate)
+ 	}
+ }
+ 
+-/* LG's peak shared voltage and interconnect votes. Hold shared resources across independent
+- * CPU policies; CPU voltages are switched individually by cpufreq-dt.
++/* LG's peak shared voltage and interconnect votes. The active controller
++ * takes over only after PMIC verification. cpufreq-dt handles the core rails.
+  */
+-static int v500_prepare_krait(struct device *dev, struct clk **ebi)
++static int v500_prepare_krait(struct device *dev, struct clk **ebi,
++			      struct regulator **mem_out, struct regulator **dig_out)
+ {
+ 	static const char * const parents[] = {
+ 		"aux0", "aux1", "aux2", "aux3", "aux-l2",
+@@ -85,6 +86,8 @@ static int v500_prepare_krait(struct device *dev, struct clk **ebi)
+ 		else if (owner_ret != -EOPNOTSUPP)
+ 			dev_info(dev, "V500 RPM sleep shadow owner=krait registered=0 error=%d\n",
+ 				 owner_ret);
++		*mem_out = mem;
++		*dig_out = dig;
+ 		*ebi = clk;
+ 		return 0;
+ 	}
+diff --git a/drivers/cpufreq/cpufreq-dt.c b/drivers/cpufreq/cpufreq-dt.c
+index 8f8f1949d66f6d3986756dd660505b61995df194..8a43dd6103128d1b49f0d91e43791ae379e21328 100644
+--- a/drivers/cpufreq/cpufreq-dt.c
++++ b/drivers/cpufreq/cpufreq-dt.c
+@@ -8,6 +8,7 @@
+ 
+ #define pr_fmt(fmt)	KBUILD_MODNAME ": " fmt
+ 
++#include <linux/soc/qcom/v500-dvfs.h>
+ #include <linux/clk.h>
+ #include <linux/cpu.h>
+ #include <linux/cpufreq.h>
+@@ -59,6 +60,11 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	struct private_data *priv = policy->driver_data;
+ 	unsigned long freq = policy->freq_table[index].frequency;
+ 
++	/* Only the V500 has coupled L2, DIG, MEM and bus votes. */
++#if IS_BUILTIN(CONFIG_KRAITCC) && IS_ENABLED(CONFIG_SUSPEND)
++	if (of_machine_is_compatible("lg,v500"))
++		return v500_krait_target(priv->cpu_dev, freq * 1000);
++#endif
+ 	return dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
+ }
+ 
+diff --git a/drivers/mfd/qcom_rpm.c b/drivers/mfd/qcom_rpm.c
+index 1ad36fc65d44b206b2901497b9befef8dba4e5ab..fb5108d3db56f56ad6ae7fe4792cb29e00b2e89e 100644
+--- a/drivers/mfd/qcom_rpm.c
++++ b/drivers/mfd/qcom_rpm.c
+@@ -5,6 +5,7 @@
+  * Author: Bjorn Andersson <bjorn.andersson@sonymobile.com>
+  */
+ 
++#include <linux/soc/qcom/v500-dvfs.h>
+ #include <linux/cpumask.h>
+ #include <linux/delay.h>
+ #include <linux/smp.h>
+@@ -886,6 +887,49 @@ static struct platform_device *qcom_rpm_v500_device(void)
+ 	return pdev ?: ERR_PTR(-EPROBE_DEFER);
+ }
+ 
++/* Read all ACTIVE status words from the same APQ8064 firmware update.
++ * On this firmware both rail words can be zero. Never use them as proof.
++ */
++int qcom_rpm_v500_krait_snapshot(u32 *dig, u32 *mem, u32 *khz)
++{
++	const struct qcom_rpm_resource *res = apq8064_rpm_resource_table;
++	struct platform_device *pdev = qcom_rpm_v500_device();
++	struct qcom_rpm *rpm;
++	u32 seq, s3, l24, bus;
++	int i, ret = -EAGAIN;
++
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	if (!device_trylock(&pdev->dev))
++		goto put;
++	rpm = dev_get_drvdata(&pdev->dev);
++	if (!pdev->dev.driver || !rpm || rpm->data != &apq8064_template) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	for (i = 0; i < 16; ++i) {
++		seq = readl(RPM_STATUS_REG(rpm, 7));
++		if (seq & 1)
++			continue;
++		s3 = readl(RPM_STATUS_REG(rpm, res[QCOM_RPM_PM8921_SMPS3].status_id));
++		l24 = readl(RPM_STATUS_REG(rpm, res[QCOM_RPM_PM8921_LDO24].status_id));
++		bus = readl(RPM_STATUS_REG(rpm, res[QCOM_RPM_EBI1_CLK].status_id));
++		if (seq != readl(RPM_STATUS_REG(rpm, 7)))
++			continue;
++		*dig = s3 & V500_GDHS_RAIL_UV_MASK;
++		*mem = l24 & V500_GDHS_RAIL_UV_MASK;
++		*khz = bus;
++		ret = 0;
++		break;
++	}
++unlock:
++	device_unlock(&pdev->dev);
++put:
++	put_device(&pdev->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_rpm_v500_krait_snapshot);
++
+ int qcom_rpm_v500_mm_fabric_halt(u32 mask, bool halt)
+ {
+ 	struct platform_device *pdev;
+diff --git a/drivers/regulator/qcom_rpm-regulator.c b/drivers/regulator/qcom_rpm-regulator.c
+index 4c0cc7100c9a9b2cbb957aab173a4c462f4fa638..74dd2a15d8acb9e936df0a1d6e83619e2521c8f4 100644
+--- a/drivers/regulator/qcom_rpm-regulator.c
++++ b/drivers/regulator/qcom_rpm-regulator.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/soc/qcom/v500-dvfs.h>
+ #include <linux/module.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -1168,6 +1169,33 @@ static struct qcom_rpm_reg *v500_sleep_supply(struct device *dev,
+ 	return match ? vreg : NULL;
+ }
+ 
++/* After a failed transition regulator core can legitimately suppress a
++ * duplicate request. Re-issue only the existing high vote, through the
++ * matching enabled regulator and the normal serialized ACTIVE writer.
++ */
++int v500_reassert_peak(struct device *dev, struct regulator *supply, bool mem)
++{
++	struct qcom_rpm_reg *r;
++	int ret = -EIO;
++
++	if (!dev || !of_device_is_compatible(dev->of_node, "lg,v500-krait-cc"))
++		return -ENODEV;
++	if (IS_ERR_OR_NULL(supply) || supply->dev != dev ||
++	    !READ_ONCE(supply->enable_count) ||
++	    supply->rdev->desc->ops != &uV_ops)
++		return -ENODEV;
++	r = rdev_get_drvdata(supply->rdev);
++	if (!r || r->resource != (mem ? QCOM_RPM_PM8921_LDO24 :
++				    QCOM_RPM_PM8921_SMPS3))
++		return -ENODEV;
++	mutex_lock(&r->lock);
++	if (r->is_enabled && r->uV == 1150000)
++		ret = rpm_reg_write(r, &r->parts->uV, r->uV);
++	mutex_unlock(&r->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(v500_reassert_peak);
++
+ /* The stock Krait/USB SLEEP inventory only covers these AP supply edges.
+  * Recompute at owner registration on this static board. In particular,
+  * enabling Riva adds both an S3 and an L24 consumer.
+diff --git a/include/linux/soc/qcom/v500-dvfs.h b/include/linux/soc/qcom/v500-dvfs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5498d7a6a6b7fca76268ac7e0e3055e00932d8e9
+--- /dev/null
++++ b/include/linux/soc/qcom/v500-dvfs.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _V500_AWIFI_DVFS_H
++#define _V500_AWIFI_DVFS_H
++#include <linux/types.h>
++
++struct regulator;
++struct device;
++
++int v500_reassert_peak(struct device *dev, struct regulator *supply, bool mem);
++int v500_krait_target(struct device *cpu, unsigned long hz);
++int qcom_rpm_v500_krait_snapshot(u32 *dig, u32 *mem, u32 *khz);
++
++#endif
