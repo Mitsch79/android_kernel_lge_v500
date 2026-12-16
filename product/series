@@ -27,3 +27,4 @@
 27-awifi-fabric-lg.patch
 28-awifi-bt-smd-endpoints.patch
 29-awifi-riva-autoboot.patch
+30-awifi-audio.patch
