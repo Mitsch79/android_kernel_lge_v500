@@ -29,3 +29,4 @@
 29-awifi-riva-autoboot.patch
 30-awifi-audio.patch
 31-awifi-audio-dai-irq.patch
+32-awifi-sdcc1-bam48.patch
