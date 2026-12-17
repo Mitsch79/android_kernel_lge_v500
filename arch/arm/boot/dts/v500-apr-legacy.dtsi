@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/soc/qcom,apr.h>
+
+&{/soc/remoteproc@28400000/smd-edge} {
+	apr {
+		compatible = "qcom,apq8064-apr";
+		qcom,smd-channels = "apr_audio_svc";
+		qcom,domain = <APR_DOMAIN_ADSP>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		service@3 {
+			compatible = "qcom,apq8064-q6core";
+			reg = <APR_SVC_ADSP_CORE>;
+		};
+
+		service@4 {
+			compatible = "qcom,apq8064-q6afe";
+			reg = <APR_SVC_AFE>;
+		};
+	};
+};

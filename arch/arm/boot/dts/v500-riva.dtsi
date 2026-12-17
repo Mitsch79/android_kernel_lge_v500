@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+&{/soc/rpm@108000} {
+	regulators {
+		vin_lvs2-supply = <&pm8921_s1>;
+
+		s2 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+			qcom,switch-mode-frequency = <1600000>;
+			regulator-allow-set-load;
+		};
+	};
+};
+
+&riva {
+	pinctrl-names = "default";
+	pinctrl-0 = <&riva_wlan_pin_a>;
+	pll-supply = <&pm8921_lvs7>;
+	status = "okay";
+
+	iris {
+		compatible = "lge,v500-wcn3660", "qcom,wcn3660";
+		/delete-property/ vddpa-supply;
+	};
+
+	smd-edge {
+		wcnss {
+			compatible = "lge,v500-wcnss", "qcom,wcnss";
+		};
+	};
+};

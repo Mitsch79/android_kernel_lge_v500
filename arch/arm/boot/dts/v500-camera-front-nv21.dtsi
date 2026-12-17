@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+&v500_vfe_power {
+	lge,vfe-retain-memory;
+};
+
+&v500_vfe_mmu {
+	#iommu-cells = <2>;
+	lge,vfe-nc-inner-shareable;
+};
+
+&v500_vfe {
+	/* Image writers use context 0, miscellaneous traffic uses context 1. */
+	iommus = <&v500_vfe_mmu 2 0>, <&v500_vfe_mmu 3 0>, <&v500_vfe_mmu 4 0>,
+		 <&v500_vfe_mmu 5 0>, <&v500_vfe_mmu 6 0>, <&v500_vfe_mmu 7 0>,
+		 <&v500_vfe_mmu 8 0>, <&v500_vfe_mmu 0 1>, <&v500_vfe_mmu 1 1>,
+		 <&v500_vfe_mmu 9 1>;
+	lge,imx119-nv21;
+};
+
+&{/soc/camera-receiver@4800400} {
+	lge,imx119-nv21;
+};

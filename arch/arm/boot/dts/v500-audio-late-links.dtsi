@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+&{/soc/slim@28080000/audio-codec@1,0} {
+	qcom,slim-connect-after-afe;
+};

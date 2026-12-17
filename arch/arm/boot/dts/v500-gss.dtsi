@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,rpmcc.h>
+
+/ {
+	reserved-memory {
+		gss_mem: gss@89000000 {
+			reg = <0x89000000 0x00d00000>;
+			no-map;
+		};
+	};
+
+	gss {
+		compatible = "qcom,apq8064-gss-pil";
+		memory-region = <&gss_mem>;
+		interrupts-extended = <&intc GIC_SPI 36 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smsm 0 IRQ_TYPE_EDGE_BOTH>,
+				      <&modem_smsm 3 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "watchdog", "smsm-init", "smsm-smdinit";
+		clocks = <&rpmcc RPM_CXO_A_CLK>;
+		clock-names = "xo";
+		qcom,rpm = <&{/soc/rpm@108000}>;
+		qcom,smem-states = <&apps_smsm 5>;
+		qcom,smem-state-names = "rpc-ready";
+
+		smd-edge {
+			label = "gss";
+			interrupts = <GIC_SPI 37 IRQ_TYPE_EDGE_RISING>;
+			qcom,ipc = <&l2cc 8 3>;
+			qcom,smd-edge = <0>;
+		};
+	};
+};

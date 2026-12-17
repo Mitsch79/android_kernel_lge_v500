@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,mmcc-msm8960.h>
+#include <dt-bindings/reset/qcom,mmcc-msm8960.h>
+
+&mmcc {
+	compatible = "qcom,mmcc-apq8064", "syscon";
+};
+
+&{/} {
+	vidc_opp_table: opp-table-vidc {
+		compatible = "operating-points-v2";
+
+		/* S3's board minimum also applies to the legacy 48 MHz boot step. */
+		opp-48000000 {
+			opp-hz = /bits/ 64 <48000000>;
+			opp-microvolt = <1050000 1050000 1150000>;
+		};
+
+		opp-133330000 {
+			opp-hz = /bits/ 64 <133330000>;
+			opp-microvolt = <1050000 1050000 1150000>;
+		};
+
+		opp-200000000 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-microvolt = <1050000 1050000 1150000>;
+		};
+	};
+};
+
+&{/soc} {
+	vidc_power: video-power-controller {
+		compatible = "qcom,apq8064-vidc-power";
+		#power-domain-cells = <0>;
+		clocks = <&mmcc VCODEC_CLK>, <&mmcc VCODEC_AHB_CLK>,
+			 <&mmcc VCODEC_AXI_CLK>, <&mmcc VCODEC_AXI_A_CLK>,
+			 <&mmcc VCODEC_AXI_B_CLK>, <&mmcc SMMU_AHB_CLK>;
+		clock-names = "core", "iface", "bus", "bus-a", "bus-b", "smmu";
+		resets = <&mmcc VCODEC_RESET>, <&mmcc VCODEC_AHB_RESET>,
+			 <&mmcc VCODEC_AXI_RESET>;
+		reset-names = "core", "iface", "bus";
+		qcom,mmcc = <&mmcc>;
+		qcom,rpm = <&{/soc/rpm@108000}>;
+	};
+
+	vidc_mmu_a: iommu@7a00000 {
+		compatible = "qcom,apq8064-iommu";
+		reg = <0x07a00000 0x00100000>;
+		interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mmcc SMMU_AHB_CLK>, <&mmcc VCODEC_AXI_A_CLK>;
+		clock-names = "smmu_pclk", "iommu_clk";
+		power-domains = <&vidc_power>;
+		#iommu-cells = <1>;
+		qcom,ncb = <2>;
+	};
+
+	vidc_mmu_b: iommu@7b00000 {
+		compatible = "qcom,apq8064-iommu";
+		reg = <0x07b00000 0x00100000>;
+		interrupts = <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mmcc SMMU_AHB_CLK>, <&mmcc VCODEC_AXI_B_CLK>;
+		clock-names = "smmu_pclk", "iommu_clk";
+		power-domains = <&vidc_power>;
+		#iommu-cells = <1>;
+		qcom,ncb = <2>;
+	};
+
+	video-codec@4400000 {
+		compatible = "qcom,apq8064-vidc";
+		reg = <0x04400000 0x00100000>;
+		interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&vidc_power>;
+		clocks = <&mmcc VCODEC_CLK>;
+		clock-names = "core";
+		vdd-supply = <&pm8921_s3>;
+		operating-points-v2 = <&vidc_opp_table>;
+		iommus = <&vidc_mmu_a 0>, <&vidc_mmu_a 1>,
+			 <&vidc_mmu_a 2>, <&vidc_mmu_a 5>,
+			 <&vidc_mmu_a 6>, <&vidc_mmu_a 7>,
+			 <&vidc_mmu_a 8>, <&vidc_mmu_a 9>,
+			 <&vidc_mmu_a 10>, <&vidc_mmu_a 11>,
+			 <&vidc_mmu_a 12>, <&vidc_mmu_a 13>,
+			 <&vidc_mmu_a 14>, <&vidc_mmu_a 15>,
+			 <&vidc_mmu_b 0>, <&vidc_mmu_b 1>,
+			 <&vidc_mmu_b 6>, <&vidc_mmu_b 7>,
+			 <&vidc_mmu_b 8>, <&vidc_mmu_b 9>,
+			 <&vidc_mmu_b 10>, <&vidc_mmu_b 11>,
+			 <&vidc_mmu_b 12>, <&vidc_mmu_b 13>,
+			 <&vidc_mmu_b 14>, <&vidc_mmu_b 15>;
+	};
+};

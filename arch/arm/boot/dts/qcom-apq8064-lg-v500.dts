@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+
+#include "qcom-apq8064-v2.0.dtsi"
+
+/ {
+	model = "LG G Pad 8.3 (V500)";
+	compatible = "lg,v500", "qcom,apq8064";
+	chassis-type = "tablet";
+
+	aliases {
+		mmc0 = &sdcc1;
+		serial0 = &gsbi7_serial;
+	};
+
+	memory@80200000 {
+		device_type = "memory";
+		reg = <0x80200000 0x08600000>,
+		      <0x8a000000 0x03a00000>,
+		      <0x8ec00000 0x00400000>,
+		      <0x8f700000 0x00700000>,
+		      <0x90100000 0x0fd00000>,
+		      <0xa6c00000 0x57500000>,
+		      <0xfff00000 0x000ff000>;
+		linux,usable-memory = <0x80200000 0x08600000>,
+		      <0x8a000000 0x03a00000>,
+		      <0x8ec00000 0x00400000>,
+		      <0x8f700000 0x00700000>,
+		      <0x90100000 0x0fd00000>,
+		      <0xa6c00000 0x57500000>,
+		      <0xfff00000 0x000ff000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ramoops@88700000 {
+			compatible = "ramoops";
+			reg = <0x88700000 0x00020000>;
+			console-size = <0x00020000>;
+		};
+	};
+
+	soc {
+		sram@2a03f000 {
+			compatible = "qcom,apq8064-imem", "syscon", "simple-mfd";
+			reg = <0x2a03f000 0x1000>;
+
+			reboot-mode {
+				compatible = "syscon-reboot-mode";
+				offset = <0x65c>;
+				mode-normal = <0x77665501>;
+				/* Android adbd requests "shell" for a normal reboot. */
+				mode-shell = <0x77665501>;
+				mode-recovery = <0x77665502>;
+			};
+		};
+	};
+};
+
+/* Legacy awifi power and interrupt configuration. */
+
+&pmicintc {
+
+	v500_usb_vbus: usb-vbus {
+		compatible = "qcom,pm8921-usb-vbus";
+		/* PM8921 USBIN_VALID: block 1, bit 7. */
+		interrupts-extended = <&pmicintc 15 IRQ_TYPE_EDGE_BOTH>;
+	};
+};
+
+&{/soc/rpm@108000} {
+	regulators {
+		compatible = "qcom,rpm-pm8921-regulators";
+
+		v500_s3: s3 {
+			/* LG msm_otg votes at least 1.045 V for active VDDCX. */
+			regulator-min-microvolt = <1050000>;
+			regulator-max-microvolt = <1050000>;
+			qcom,switch-mode-frequency = <4800000>;
+		};
+
+		v500_s4: s4 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			qcom,switch-mode-frequency = <3200000>;
+			regulator-always-on;
+		};
+
+		v500_l3: l3 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-allow-set-load;
+			bias-pull-down;
+		};
+
+		v500_l4: l4 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+			bias-pull-down;
+		};
+
+		v500_l5: l5 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-always-on;
+			bias-pull-down;
+		};
+	};
+};
+
+&sdcc1 {
+	vmmc-supply = <&v500_l5>;
+	vqmmc-supply = <&v500_s4>;
+	/delete-property/ cap-sd-highspeed;
+	max-frequency = <48000000>;
+	status = "okay";
+};
+
+&usb_hs1_phy {
+	extcon = <&v500_usb_vbus>;
+	resets = <&gcc USB_PHY0_RESET>;
+	/* The USB PHY needs the RPM vote for the TCXO D0 output. */
+	clocks = <&sleep_clk>, <&rpmcc RPM_XO_D0>;
+	v3p3-supply = <&v500_l3>;
+	v1p8-supply = <&v500_l4>;
+	/* LG peripheral-mode tuning, encoded as ULPI 0x80 offsets. */
+	qcom,init-seq = /bits/ 8 <0x00 0x44 0x01 0x39 0x02 0x21 0x03 0x33>;
+};
+
+&usb1 {
+	extcon = <&v500_usb_vbus>;
+	vddcx-supply = <&v500_s3>;
+	clocks = <&gcc USB_HS1_H_CLK>, <&rpmcc RPM_DAYTONA_FABRIC_CLK>,
+		 <&gcc USB_HS1_XCVR_CLK>;
+	clock-names = "iface", "core", "fs";
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&gsbi7 {
+	qcom,mode = <GSBI_PROT_I2C_UART>;
+	status = "okay";
+};
+
+&gsbi7_serial {
+	pinctrl-names = "default";
+	pinctrl-0 = <&gsbi7_uart_2pins>;
+	status = "okay";
+};
+
+&{/memory@0} { status = "disabled"; };
+
+/* SDCC1 only. Inherit TX 2 / RX 1, keep the 48 MHz timing limit. */
+&sdcc1 { lge,v500-bam-completion; };
+&sdcc1bam { lge,v500-bam-completion; };
+&gsbi7_serial { status = "disabled"; };
+
+#include "awifi-display.dtsi"
+#include "awifi-power.dtsi"
+#include "awifi-standby.dtsi"
+
+#define V500_SLIM_BAM_MODE 2
+#include "v500-riva.dtsi"
+#include "v500-gss.dtsi"
+#include "v500-input.dtsi"
+#include "v500-dsps.dtsi"
+#include "v500-lpass.dtsi"
+#include "v500-wcd9310.dtsi"
+#include "v500-camera-sensors.dtsi"
+#include "v500-camera-front-nv21.dtsi"
+#include "v500-apr-legacy.dtsi"
+#include "v500-audio-pcm.dtsi"
+#include "v500-audio-bam.dtsi"
+#include "v500-audio-late-links.dtsi"
+#include "v500-max1462x.dtsi"
+#include "v500-vidc.dtsi"
+#include "v500-vidc-contexts.dtsi"
+// SPDX-License-Identifier: GPL-2.0-only
+
+&{/reserved-memory} {
+	rmtfs@8ff00000 {
+		compatible = "qcom,rmtfs-mem";
+		reg = <0x8ff00000 0x00040000>;
+		no-map;
+		qcom,client-id = <1>;
+	};
+};
+
+&{/gss} {
+	lge,retain-cxo-vote;
+};
+
+
+&riva {
+	clocks = <&rpmcc RPM_CXO_CLK>;
+	clock-names = "cxo";
+};
+
+&{/soc/timer@200a000} {
+	lge,dgt-clockevent;
+};
+&{/soc/camera-receiver@4800000} { status = "disabled"; };
+&{/soc/video-codec@4400000} { compatible = "qcom,apq8064-vidc-v4l2"; };

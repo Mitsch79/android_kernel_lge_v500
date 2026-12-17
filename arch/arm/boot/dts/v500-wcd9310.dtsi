@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,lcc-msm8960.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+&{/soc/rpm@108000/regulators} {
+	vdd_l25-supply = <&pm8921_s1>;
+};
+
+&pm8921_l25 {
+	regulator-min-microvolt = <1250000>;
+	regulator-max-microvolt = <1250000>;
+	regulator-always-on;
+};
+
+&tlmm_pinmux {
+	compatible = "qcom,apq8064-pinctrl", "syscon";
+
+	v500_slimbus_pins: slimbus-state {
+		pins = "gpio40", "gpio41";
+		function = "slimbus";
+		drive-strength = <8>;
+		bias-bus-hold;
+	};
+};
+
+&pm8921_gpio {
+	wcd9310_reset: codec-reset-state {
+		pins = "gpio34";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+};
+
+&{/soc} {
+	slim@28080000 {
+		compatible = "qcom,apq8064-slim", "qcom,slim";
+		reg = <0x28080000 0x2000>;
+		reg-names = "ctrl";
+		qcom,tlmm-slew = <&tlmm_pinmux 0x207c>;
+		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&lcc SLIMBUS_SRC>, <&lcc AUDIO_SLIMBUS_CLK>;
+		clock-names = "iface", "core";
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_slimbus_pins>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		wcd9310_interface: audio-interface@0,0 {
+			compatible = "slim217,60";
+			reg = <0 0>;
+		};
+
+		audio-codec@1,0 {
+			compatible = "slim217,60";
+			reg = <1 0>;
+			slim-ifc-dev = <&wcd9310_interface>;
+			pinctrl-names = "reset";
+			pinctrl-0 = <&wcd9310_reset>;
+			reset-gpios = <&pm8921_gpio 34 GPIO_ACTIVE_LOW>;
+			irq-gpios = <&tlmm_pinmux 42 GPIO_ACTIVE_HIGH>;
+			vdd-1p8-supply = <&v500_s4>;
+			vdd-1p25-supply = <&pm8921_l25>;
+		};
+	};
+};

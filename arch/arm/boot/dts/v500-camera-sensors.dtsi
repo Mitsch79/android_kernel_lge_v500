@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,mmcc-msm8960.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/reset/qcom,mmcc-msm8960.h>
+#include <dt-bindings/soc/qcom,gsbi.h>
+
+&gsbi4 {
+	qcom,mode = <GSBI_PROT_I2C>;
+	status = "okay";
+};
+
+&gsbi4_i2c {
+	clock-frequency = <200000>;
+	status = "okay";
+};
+
+&mmcc {
+	compatible = "qcom,mmcc-apq8064", "syscon";
+};
+
+&i2c4_pins {
+	pinconf {
+		drive-strength = <8>;
+	};
+};
+
+&tlmm_pinmux {
+	compatible = "qcom,apq8064-pinctrl", "syscon";
+
+	rear_camera_clock: rear-camera-clock-state {
+		pins = "gpio5";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	front_camera_clock: front-camera-clock-state {
+		pins = "gpio2";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&pm8921_gpio {
+	rear_camera_reset: rear-camera-reset-state {
+		pins = "gpio27";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	front_camera_reset: front-camera-reset-state {
+		pins = "gpio28";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+};
+
+&{/soc/rpm@108000/regulators} {
+	vin_lvs2-supply = <&pm8921_s1>;
+	vin_lvs4_5_7-supply = <&v500_s4>;
+};
+
+&pm8921_l11 {
+	regulator-min-microvolt = <2850000>;
+	regulator-max-microvolt = <2850000>;
+};
+
+&pm8921_l17 {
+	regulator-min-microvolt = <2850000>;
+	regulator-max-microvolt = <2850000>;
+};
+
+&pm8921_l12 {
+	regulator-min-microvolt = <1500000>;
+	regulator-max-microvolt = <1500000>;
+};
+
+&pm8921_l29 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/ {
+	camera-i2c-mux {
+		compatible = "qcom,apq8064-camera-i2c-mux";
+		i2c-parent = <&gsbi4_i2c>;
+		qcom,tlmm = <&tlmm_pinmux>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			v500_rear_sensor: camera@10 {
+				compatible = "samsung,s5k4e5ya";
+				reg = <0x10>;
+				clocks = <&mmcc CAMCLK0_CLK>, <&mmcc CAMCLK0_SRC>;
+				clock-names = "xclk", "xclk-source";
+				pinctrl-names = "default";
+				pinctrl-0 = <&rear_camera_clock &rear_camera_reset>;
+				reset-gpios = <&pm8921_gpio 27 GPIO_ACTIVE_LOW>;
+				/* AWIFI revision A and newer, including V500 No. 3. */
+				dvdd-supply = <&pm8921_l12>;
+				iovdd-supply = <&pm8921_lvs5>;
+				avdd-supply = <&pm8921_l11>;
+			};
+
+			v500_front_sensor: camera@37 {
+				compatible = "sony,imx119";
+				reg = <0x37>;
+				clocks = <&mmcc CAMCLK2_CLK>, <&mmcc CAMCLK2_SRC>;
+				clock-names = "xclk", "xclk-source";
+				pinctrl-names = "default";
+				pinctrl-0 = <&front_camera_clock &front_camera_reset>;
+				reset-gpios = <&pm8921_gpio 28 GPIO_ACTIVE_LOW>;
+				dvdd-supply = <&pm8921_lvs2>;
+				iovdd-supply = <&pm8921_l29>;
+				avdd-supply = <&pm8921_l17>;
+				i2c-supply = <&pm8921_lvs5>;
+			};
+		};
+	};
+};
+
+&{/soc} {
+	v500_vfe_power: camera-power-controller {
+		compatible = "qcom,apq8064-camera-power";
+		#power-domain-cells = <0>;
+		clocks = <&mmcc VFE_AXI_CLK>, <&mmcc VFE_AHB_CLK>,
+			 <&mmcc VFE_CLK>, <&mmcc VFE_CSI_CLK>,
+			 <&mmcc SMMU_AHB_CLK>, <&mmcc VFE_SRC>;
+		clock-names = "bus", "iface", "core", "csi", "smmu", "source";
+		resets = <&mmcc VFE_AXI_RESET>, <&mmcc VFE_AHB_RESET>,
+			 <&mmcc VFE_RESET>, <&mmcc VFE_CSI_RESET>;
+		qcom,mmcc = <&mmcc>;
+		qcom,rpm = <&{/soc/rpm@108000}>;
+	};
+
+	v500_vfe_mmu: iommu@7900000 {
+		compatible = "qcom,apq8064-iommu";
+		reg = <0x07900000 0x00100000>;
+		interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mmcc SMMU_AHB_CLK>, <&mmcc VFE_AXI_CLK>;
+		clock-names = "smmu_pclk", "iommu_clk";
+		power-domains = <&v500_vfe_power>;
+		#iommu-cells = <1>;
+		qcom,ncb = <2>;
+	};
+
+	v500_vfe: camera-vfe@4500000 {
+		compatible = "qcom,apq8064-camera-vfe";
+		reg = <0x04500000 0x100000>;
+		interrupts = <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&mmcc VFE_CLK>, <&rpmcc RPM_MM_FABRIC_A_CLK>;
+		clock-names = "core", "fabric";
+		power-domains = <&v500_vfe_power>;
+		iommus = <&v500_vfe_mmu 0>, <&v500_vfe_mmu 1>, <&v500_vfe_mmu 2>,
+			 <&v500_vfe_mmu 3>, <&v500_vfe_mmu 4>, <&v500_vfe_mmu 5>,
+			 <&v500_vfe_mmu 6>, <&v500_vfe_mmu 7>, <&v500_vfe_mmu 8>,
+			 <&v500_vfe_mmu 9>;
+	};
+
+	v500_ispif: camera-ispif@4800800 {
+		compatible = "qcom,apq8064-camera-ispif";
+		reg = <0x04800800 0x400>;
+		clocks = <&mmcc CSI_PIX_CLK>, <&mmcc CSI_RDI_CLK>,
+			 <&mmcc CSI_PIX1_CLK>, <&mmcc CSI_RDI1_CLK>,
+			 <&mmcc CSI_RDI2_CLK>;
+		clock-names = "pix0", "rdi0", "pix1", "rdi1", "rdi2";
+		power-domains = <&v500_vfe_power>;
+	};
+
+	camera-receiver@4800000 {
+		compatible = "qcom,apq8064-camera-csi";
+		reg = <0x04800000 0x400>, <0x04800c00 0x400>;
+		reg-names = "csid", "csiphy";
+		interrupts = <GIC_SPI 84 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&mmcc CSI0_SRC>, <&mmcc CSI0_CLK>,
+			 <&mmcc CSI0_PHY_CLK>, <&mmcc CSI_AHB_CLK>,
+			 <&mmcc CSIPHYTIMER_SRC>, <&mmcc CSIPHY0_TIMER_CLK>;
+		clock-names = "core-source", "core", "phy", "iface",
+			      "phy-source", "phy-timer";
+		vdda-supply = <&pm8921_l2>;
+		qcom,sensor = <&v500_rear_sensor>;
+		qcom,ispif = <&v500_ispif>;
+		qcom,vfe = <&v500_vfe>;
+		qcom,csid-index = <0>;
+		qcom,lane-mask = <0x3>;
+		qcom,lane-assign = <0xe4>;
+		qcom,settle-count = <0x18>;
+	};
+
+	camera-receiver@4800400 {
+		compatible = "qcom,apq8064-camera-csi";
+		reg = <0x04800400 0x400>, <0x04801000 0x400>;
+		reg-names = "csid", "csiphy";
+		interrupts = <GIC_SPI 83 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&mmcc CSI1_SRC>, <&mmcc CSI1_CLK>,
+			 <&mmcc CSI1_PHY_CLK>, <&mmcc CSI_AHB_CLK>,
+			 <&mmcc CSIPHYTIMER_SRC>, <&mmcc CSIPHY1_TIMER_CLK>;
+		clock-names = "core-source", "core", "phy", "iface",
+			      "phy-source", "phy-timer";
+		vdda-supply = <&pm8921_l2>;
+		qcom,sensor = <&v500_front_sensor>;
+		qcom,ispif = <&v500_ispif>;
+		qcom,vfe = <&v500_vfe>;
+		qcom,csid-index = <1>;
+		qcom,lane-mask = <0x1>;
+		qcom,lane-assign = <0xe4>;
+		qcom,settle-count = <0x1b>;
+	};
+};

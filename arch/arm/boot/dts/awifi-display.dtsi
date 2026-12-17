@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/reset/qcom,mmcc-msm8960.h>
+
+/ {
+	panel_backlight: panel-backlight {
+		compatible = "led-backlight";
+		leds = <&panel_led>;
+		/* LG AWIFI LM3532 mapping. Index zero switches the LEDs off. */
+		brightness-levels = <
+			0 74 78 78 82 82 86 86 90 90 93 93 96 96 99 99
+			102 102 105 105 108 108 111 111 114 114 117 117 120 120 122 122
+			125 125 127 127 129 129 131 131 134 134 136 136 138 138 141 141
+			143 143 146 146 148 148 151 151 151 153 153 153 153 155 155 155
+			155 157 157 159 159 159 161 161 162 162 162 164 164 165 165 166
+			166 168 168 168 170 170 171 171 172 172 173 173 174 174 176 176
+			177 178 179 180 180 181 181 182 183 183 184 184 185 185 186 186
+			187 187 188 188 189 189 189 190 190 190 191 191 192 193 193 194
+			194 195 195 196 197 197 198 198 199 200 201 201 202 202 203 203
+			204 204 205 206 206 207 208 209 210 211 212 213 214 215 215 215
+			215 216 216 216 217 217 218 218 219 219 220 220 220 221 221 222
+			222 222 223 223 224 224 225 225 226 226 227 227 228 228 228 229
+			229 230 230 231 232 233 233 233 234 234 235 235 236 236 236 237
+			237 237 238 238 239 239 240 240 241 241 242 242 243 243 243 244
+			244 244 245 245 245 246 246 246 247 247 248 248 248 249 249 249
+			250 250 250 251 251 251 252 252 253 253 253 254 254 254 254 255
+		>;
+		default-brightness-level = <99>; /* LM3532 target 180 */
+	};
+
+	v500_lcd_vdd: regulator-lcd-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-vdd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pm8921_gpio 26 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		off-on-delay-us = <400000>;
+	};
+};
+
+&{/soc/timer@200a000} {
+	clocks = <&sleep_clk>;
+	clock-names = "sleep";
+};
+
+&{/soc/rpm@108000} {
+	regulators {
+		vdd_l1_l2_l12_l18-supply = <&v500_s4>;
+		vin_lvs1_3_6-supply = <&v500_s4>;
+
+		v500_l2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+		};
+
+		v500_l15: l15 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		v500_l21: l21 {
+			regulator-min-microvolt = <1950000>;
+			regulator-max-microvolt = <1950000>;
+		};
+
+		v500_lvs6: lvs6 {
+			bias-pull-down;
+		};
+	};
+};
+
+&gsbi1 {
+	qcom,mode = <GSBI_PROT_I2C>;
+	status = "okay";
+};
+
+&gsbi1_i2c {
+	status = "okay";
+
+	led-controller@38 {
+		compatible = "ti,lm3532";
+		reg = <0x38>;
+		enable-gpios = <&pm8921_gpio 24 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		panel_led: led@0 {
+			reg = <0>;
+			led-sources = <0 1 2>;
+			ti,led-mode = <0>;
+			led-max-microamp = <20200>;
+			label = "lcd-backlight";
+		};
+	};
+};
+
+&gsbi3 {
+	qcom,mode = <GSBI_PROT_I2C>;
+	status = "okay";
+};
+
+&gsbi3_i2c {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@4b {
+		compatible = "atmel,maxtouch";
+		reg = <0x4b>;
+		interrupt-parent = <&tlmm_pinmux>;
+		interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm_pinmux 33 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&v500_l15>;
+		vdd-supply = <&v500_l21>;
+	};
+};
+
+&mdp {
+	resets = <&mmcc MDP_RESET>;
+	clocks = <&mmcc MDP_CLK>, <&mmcc MDP_AHB_CLK>, <&mmcc MDP_AXI_CLK>,
+		 <&mmcc MDP_LUT_CLK>, <&mmcc HDMI_TV_CLK>, <&mmcc MDP_TV_CLK>,
+		 <&rpmcc RPM_EBI1_A_CLK>;
+	clock-names = "core_clk", "iface_clk", "bus_clk", "lut_clk", "hdmi_clk",
+		      "tv_clk", "ebi1";
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_opp_table {
+	/delete-node/ opp-450000000;
+	/delete-node/ opp-27000000;
+
+	opp-128000000 {
+		opp-hz = /bits/ 64 <128000000>;
+	};
+
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+	};
+
+	opp-320000000 {
+		opp-hz = /bits/ 64 <320000000>;
+	};
+
+	opp-400000000 {
+		opp-hz = /bits/ 64 <400000000>;
+	};
+};
+
+&mdp_dsi1_out {
+	remote-endpoint = <&dsi0_in>;
+};
+
+&dsi0_in {
+	remote-endpoint = <&mdp_dsi1_out>;
+};
+
+&dsi0 {
+	vdda-supply = <&v500_l2>;
+	avdd-supply = <&v500_lcd_vdd>;
+	vddio-supply = <&v500_lvs6>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "lg,ld083wu1";
+		backlight = <&panel_backlight>;
+		reg = <0>;
+
+		port {
+			v500_panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+};
+
+&dsi0_out {
+	remote-endpoint = <&v500_panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&dsi0_phy {
+	vddio-supply = <&v500_lvs6>;
+	status = "okay";
+};

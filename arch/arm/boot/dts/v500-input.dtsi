@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <dt-bindings/input/gpio-keys.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_hall_pin>;
+
+		switch-lid {
+			label = "Lid";
+			gpios = <&tlmm_pinmux 7 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <20>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_DEASSERTED>;
+		};
+	};
+};
+
+&tlmm_pinmux {
+	v500_hall_pin: hall-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+&gsbi3_i2c {
+	touchscreen@4b {
+		lge,v500-knock-on;
+	};
+};
+
+&pmicintc {
+	keypad@148 {
+		compatible = "qcom,pm8921-keypad";
+		reg = <0x148>;
+		interrupts-extended = <&pmicintc 74 IRQ_TYPE_EDGE_RISING>,
+				      <&pmicintc 75 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_keypad_rows &v500_keypad_cols>;
+		keypad,num-rows = <2>;
+		keypad,num-columns = <5>;
+		linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)
+				MATRIX_KEY(0, 1, KEY_VOLUMEDOWN)>;
+		debounce = <15>;
+		scan-delay = <32>;
+		row-hold = <91500>;
+	};
+};
+
+&pm8921_gpio {
+	v500_keypad_rows: keypad-rows-state {
+		pins = "gpio9", "gpio10";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		output-low;
+		drive-open-drain;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+
+	v500_keypad_cols: keypad-cols-state {
+		pins = "gpio1", "gpio2", "gpio3", "gpio4", "gpio5";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		input-enable;
+		qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_31P5>;
+	};
+};

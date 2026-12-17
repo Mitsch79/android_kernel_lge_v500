@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+&tlmm_pinmux {
+	v500_headset_switch: headset-switch-state {
+		pins = "gpio23";
+		function = "gpio";
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+&pm8921_gpio {
+	v500_headset_mode: headset-mode-state {
+		pins = "gpio31";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+	};
+};
+
+/ {
+	v500-headset {
+		compatible = "lge,v500-max1462x";
+		insert-gpios = <&tlmm_pinmux 38 GPIO_ACTIVE_LOW>;
+		mode-gpios = <&pm8921_gpio 31 GPIO_ACTIVE_HIGH>;
+		microphone-gpios = <&tlmm_pinmux 23 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_headset_switch &v500_headset_mode>;
+	};
+};

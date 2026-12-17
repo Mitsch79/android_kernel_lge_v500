@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,lcc-msm8960.h>
+
+&{/soc/slim@28080000} {
+	reg = <0x28080000 0x2000>, <0x28084000 0x2000>;
+	reg-names = "ctrl", "bam";
+	clocks = <&lcc SLIMBUS_SRC>, <&lcc AUDIO_SLIMBUS_CLK>, <&lcc SPS_SLIMBUS_CLK>;
+	clock-names = "iface", "core", "bam";
+	qcom,apq8064-audio-bam = <V500_SLIM_BAM_MODE>;
+};

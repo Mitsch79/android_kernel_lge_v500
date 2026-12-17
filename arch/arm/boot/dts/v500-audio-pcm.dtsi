@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,lcc-msm8960.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/soc/qcom,gsbi.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+
+&{/soc/remoteproc@28400000/smd-edge/apr/service@4} {
+	v500_afe: dais {
+		compatible = "qcom,q6afe-dais";
+		#sound-dai-cells = <1>;
+	};
+};
+
+&{/soc/remoteproc@28400000/smd-edge/apr} {
+	service@7 {
+		compatible = "qcom,apq8064-q6asm";
+		reg = <APR_SVC_ASM>;
+
+		v500_pcm: dais {
+			compatible = "qcom,q6asm-dais";
+			#sound-dai-cells = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* Expose contiguous ASM endpoints up to the MM5 PCM link. */
+			dai@0 {
+				reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+
+			dai@1 {
+				reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+
+			dai@2 {
+				reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+			};
+
+			dai@3 {
+				reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+
+			dai@4 {
+				reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+	};
+
+	service@8 {
+		compatible = "qcom,apq8064-q6adm";
+		reg = <APR_SVC_ADM>;
+
+		v500_routing: routing {
+			compatible = "qcom,q6adm-routing";
+			#sound-dai-cells = <0>;
+		};
+	};
+};
+
+&{/soc/slim@28080000/audio-codec@1,0} {
+	#sound-dai-cells = <1>;
+	clocks = <&lcc CODEC_I2S_SPKR_OSR_CLK>;
+	clock-names = "mclk";
+};
+
+&tlmm_pinmux {
+	v500_codec_mclk_pin: codec-mclk-state {
+		pins = "gpio39";
+		function = "codec_spkr_i2s";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+&{/soc/slim@28080000} {
+	pinctrl-0 = <&v500_slimbus_pins>, <&v500_codec_mclk_pin>;
+	qcom,apq8064-audio-satellite;
+};
+
+&pm8921_gpio {
+	v500_top_amp_pin: top-amplifier-enable-state {
+		pins = "gpio19";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+
+	v500_bottom_amp_pin: bottom-amplifier-enable-state {
+		pins = "gpio20";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8921_GPIO_S4>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+};
+
+&gsbi1_i2c {
+	v500_top_amp: amplifier@58 {
+		compatible = "ti,tpa2028d";
+		reg = <0x58>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_top_amp_pin>;
+		enable-gpios = <&pm8921_gpio 19 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Top";
+	};
+};
+
+&gsbi7 {
+	qcom,mode = <GSBI_PROT_I2C>;
+	status = "okay";
+};
+
+&gsbi7_i2c {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	v500_bottom_amp: amplifier@58 {
+		compatible = "ti,tpa2028d";
+		reg = <0x58>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&v500_bottom_amp_pin>;
+		enable-gpios = <&pm8921_gpio 20 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Bottom";
+	};
+};
+
+/ {
+	sound {
+		compatible = "lge,v500-audio";
+		model = "V500";
+		aux-devs = <&v500_top_amp>, <&v500_bottom_amp>;
+		audio-routing = "Top Input", "LINEOUT1",
+				"Bottom Input", "LINEOUT2";
+
+		media-dai-link {
+			link-name = "V500 PCM";
+			cpu {
+				sound-dai = <&v500_pcm MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
+		playback-dai-link {
+			link-name = "SLIMBUS 0 Playback";
+			cpu {
+				sound-dai = <&v500_afe SLIMBUS_0_RX>;
+			};
+			platform {
+				sound-dai = <&v500_routing>;
+			};
+			codec {
+				sound-dai = <&{/soc/slim@28080000/audio-codec@1,0} 0>;
+			};
+		};
+
+		capture-dai-link {
+			link-name = "SLIMBUS 0 Capture";
+			cpu {
+				sound-dai = <&v500_afe SLIMBUS_0_TX>;
+			};
+			platform {
+				sound-dai = <&v500_routing>;
+			};
+			codec {
+				sound-dai = <&{/soc/slim@28080000/audio-codec@1,0} 1>;
+			};
+		};
+	};
+};

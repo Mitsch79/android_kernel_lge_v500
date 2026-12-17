@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+&vidc_mmu_a {
+	#iommu-cells = <2>;
+};
+
+&{/soc/video-codec@4400000} {
+	iommus = <&vidc_mmu_a 2 0>, <&vidc_mmu_a 5 0>,
+		 <&vidc_mmu_a 0 1>, <&vidc_mmu_a 1 1>,
+		 <&vidc_mmu_a 6 1>, <&vidc_mmu_a 7 1>,
+		 <&vidc_mmu_a 8 1>, <&vidc_mmu_a 9 1>,
+		 <&vidc_mmu_a 10 1>, <&vidc_mmu_a 11 1>,
+		 <&vidc_mmu_a 12 1>, <&vidc_mmu_a 13 1>,
+		 <&vidc_mmu_a 14 1>, <&vidc_mmu_a 15 1>,
+		 <&vidc_mmu_b 0>, <&vidc_mmu_b 1>,
+		 <&vidc_mmu_b 6>, <&vidc_mmu_b 7>,
+		 <&vidc_mmu_b 8>, <&vidc_mmu_b 9>,
+		 <&vidc_mmu_b 10>, <&vidc_mmu_b 11>,
+		 <&vidc_mmu_b 12>, <&vidc_mmu_b 13>,
+		 <&vidc_mmu_b 14>, <&vidc_mmu_b 15>;
+};

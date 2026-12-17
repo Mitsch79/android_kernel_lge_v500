@@ -1,0 +1,1007 @@
+// SPDX-License-Identifier: GPL-2.0-only
+&xoadc {
+	lge,awifi-xoadc;
+	adc-channel@1,3 {
+		reg = <1 3>;
+		qcom,ratiometric = <1>;
+	};
+};
+
+&{/soc/rpm@108000/regulators} {
+	v500_l13: l13 {
+		regulator-name = "apq-therm";
+		regulator-min-microvolt = <2220000>;
+		regulator-max-microvolt = <2220000>;
+	};
+};
+
+&batt_therm {
+	qcom,ratiometric = <2>; /* AWIFI uses BMS_CSP */
+	lge,thermistor-millivolts;
+};
+
+&usb1 {
+	lge,v500-usb-budget;
+};
+
+&pmicintc {
+	v500_battery: battery-controller {
+		compatible = "lge,v500-pm8921-battery";
+		clocks = <&rpmcc RPM_XO_D0>;
+		io-channels = <&xoadc 0 8>, <&xoadc 0 1>, <&xoadc 0 12>, <&xoadc 0 13>,
+			      <&xoadc 0 10>, <&xoadc 1 3>;
+		io-channel-names = "thermistor", "vbat", "ref625", "ref1250", "usbin", "pa_therm0";
+		apq-therm-supply = <&v500_l13>;
+		interrupt-parent = <&pmicintc>;
+		interrupts = <15 IRQ_TYPE_EDGE_BOTH>, <13 IRQ_TYPE_EDGE_BOTH>,
+			     <26 IRQ_TYPE_EDGE_BOTH>, <29 IRQ_TYPE_EDGE_BOTH>,
+			     <10 IRQ_TYPE_EDGE_BOTH>, <20 IRQ_TYPE_EDGE_RISING>,
+			     <17 IRQ_TYPE_EDGE_BOTH>, <16 IRQ_TYPE_EDGE_BOTH>,
+			     <21 IRQ_TYPE_EDGE_RISING>, <22 IRQ_TYPE_EDGE_RISING>,
+			     <47 IRQ_TYPE_EDGE_RISING>, <44 IRQ_TYPE_EDGE_BOTH>,
+			     <8 IRQ_TYPE_EDGE_BOTH>, <12 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "usb", "present", "temp-ok", "charger-hot",
+				  "vbat-ov", "failed", "fast", "trickle", "done", "atc-failed",
+				  "vreg-ov", "batfet", "vcp", "vbatdet-low";
+	};
+};
+/* LG acpuclock-8064.c, normal pvs_tables at 386aad263c38.
+ * v0: base plus boost. v1: affected MIDRs need a 1150 mV floor before boost.
+ * Only rows marked use_for_scaling by LG are CPUFreq operating points. */
+&qfprom {
+	v500_cpu_bin: speedbin@c0 {
+		reg = <0xc0 4>;
+	};
+};
+
+&saw0 {
+	lg,cpu-voltage-control;
+	v500_cpu0_reg: cpu-regulator {
+		regulator-name = "v500-krait0";
+		regulator-min-microvolt = <850000>;
+		regulator-max-microvolt = <1300000>;
+	};
+};
+
+&CPU0 {
+	cpu-supply = <&v500_cpu0_reg>;
+};
+
+&saw1 {
+	lg,cpu-voltage-control;
+	v500_cpu1_reg: cpu-regulator {
+		regulator-name = "v500-krait1";
+		regulator-min-microvolt = <850000>;
+		regulator-max-microvolt = <1300000>;
+	};
+};
+
+&CPU1 {
+	cpu-supply = <&v500_cpu1_reg>;
+};
+
+&saw2 {
+	lg,cpu-voltage-control;
+	v500_cpu2_reg: cpu-regulator {
+		regulator-name = "v500-krait2";
+		regulator-min-microvolt = <850000>;
+		regulator-max-microvolt = <1300000>;
+	};
+};
+
+&CPU2 {
+	cpu-supply = <&v500_cpu2_reg>;
+};
+
+&saw3 {
+	lg,cpu-voltage-control;
+	v500_cpu3_reg: cpu-regulator {
+		regulator-name = "v500-krait3";
+		regulator-min-microvolt = <850000>;
+		regulator-max-microvolt = <1300000>;
+	};
+};
+
+&CPU3 {
+	cpu-supply = <&v500_cpu3_reg>;
+};
+
+/ {
+	/* Attach to CPUs only when L2 and shared RPM votes are implemented. */
+	v500_cpu_opps: opp-table-cpu {
+		compatible = "operating-points-v2-krait-cpu";
+		nvmem-cells = <&v500_cpu_bin>;
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <950000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <925000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <875000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <875000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <950000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <975000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <950000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <925000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <900000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <900000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <900000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <950000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <950000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <925000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <925000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <900000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <900000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <900000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <950000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <975000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <950000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <925000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <900000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <900000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <900000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-486000000 {
+			opp-hz = /bits/ 64 <486000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <975000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <950000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <900000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <900000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <950000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <975000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <950000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <925000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <900000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <900000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <900000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <950000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <950000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <925000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <925000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <900000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <900000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <900000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <950000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <975000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <950000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <925000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <900000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <900000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <900000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-594000000 {
+			opp-hz = /bits/ 64 <594000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1000000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <975000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <925000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <925000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <950000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <975000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <950000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <925000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <900000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <900000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <900000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <950000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <950000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <925000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <925000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <900000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <900000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <900000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <950000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <975000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <950000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <925000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <900000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <900000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <900000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-702000000 {
+			opp-hz = /bits/ 64 <702000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1025000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <1000000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <950000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <950000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <962500>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <987500>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <950000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <925000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <900000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <900000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <900000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <950000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <950000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <925000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <925000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <900000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <900000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <900000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <962500>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <987500>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <950000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <925000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <900000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <900000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <900000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-810000000 {
+			opp-hz = /bits/ 64 <810000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1075000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <1050000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <1000000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <987500>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1000000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1000000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <962500>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <925000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <912500>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <912500>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <912500>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <962500>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <962500>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <937500>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <925000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <912500>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <912500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <912500>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1000000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1000000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <962500>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <925000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <912500>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <912500>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <912500>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-918000000 {
+			opp-hz = /bits/ 64 <918000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1100000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <1075000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <1025000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1000000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1025000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1025000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <975000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <950000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <925000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <925000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <925000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <975000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <975000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <950000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <937500>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <925000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <925000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <925000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1025000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1025000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <975000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <950000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <925000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <925000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <925000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1026000000 {
+			opp-hz = /bits/ 64 <1026000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1125000>;
+			opp-microvolt-speed0-pvs0-v1 = <1150000>;
+			opp-microvolt-speed0-pvs1-v0 = <1100000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <1050000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1025000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1037500>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1037500>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1000000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <975000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <950000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <950000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <950000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1000000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1000000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <975000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <962500>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <950000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <950000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <950000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1037500>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1037500>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1000000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <975000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <950000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <950000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <950000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1134000000 {
+			opp-hz = /bits/ 64 <1134000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1175000>;
+			opp-microvolt-speed0-pvs0-v1 = <1175000>;
+			opp-microvolt-speed0-pvs1-v0 = <1150000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <1100000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1075000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1075000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1062500>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1025000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1000000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <975000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <962500>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <962500>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1025000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1025000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1000000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <987500>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <975000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <962500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <962500>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1075000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1062500>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1025000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <1000000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <975000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <962500>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <962500>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1242000000 {
+			opp-hz = /bits/ 64 <1242000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1200000>;
+			opp-microvolt-speed0-pvs0-v1 = <1200000>;
+			opp-microvolt-speed0-pvs1-v0 = <1175000>;
+			opp-microvolt-speed0-pvs1-v1 = <1175000>;
+			opp-microvolt-speed0-pvs3-v0 = <1125000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1100000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1087500>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1075000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1037500>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1012500>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <987500>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <975000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <975000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1037500>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1037500>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1012500>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <1000000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <987500>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <975000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <975000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1087500>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1075000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1037500>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <1012500>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <987500>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <975000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <975000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1350000000 {
+			opp-hz = /bits/ 64 <1350000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1225000>;
+			opp-microvolt-speed0-pvs0-v1 = <1225000>;
+			opp-microvolt-speed0-pvs1-v0 = <1200000>;
+			opp-microvolt-speed0-pvs1-v1 = <1200000>;
+			opp-microvolt-speed0-pvs3-v0 = <1150000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1125000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1125000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1112500>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1062500>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1025000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <1000000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <987500>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <987500>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1062500>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1062500>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1037500>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <1025000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <1000000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <987500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <987500>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1125000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1112500>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1062500>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <1025000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <1000000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <987500>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <987500>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1458000000 {
+			opp-hz = /bits/ 64 <1458000000>;
+			opp-supported-hw = <0x4007>;
+			opp-microvolt-speed0-pvs0-v0 = <1237500>;
+			opp-microvolt-speed0-pvs0-v1 = <1237500>;
+			opp-microvolt-speed0-pvs1-v0 = <1212500>;
+			opp-microvolt-speed0-pvs1-v1 = <1212500>;
+			opp-microvolt-speed0-pvs3-v0 = <1162500>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1137500>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs0-v0 = <1150000>;
+			opp-microvolt-speed1-pvs0-v1 = <1150000>;
+			opp-microvolt-speed1-pvs1-v0 = <1137500>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1100000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1062500>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <1025000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <1012500>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <1000000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1100000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1100000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1075000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <1050000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <1025000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <1012500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <1000000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1150000>;
+			opp-microvolt-speed14-pvs0-v1 = <1150000>;
+			opp-microvolt-speed14-pvs1-v0 = <1137500>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1100000>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <1062500>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <1025000>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <1012500>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <1000000>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1512000000 {
+			opp-hz = /bits/ 64 <1512000000>;
+			opp-supported-hw = <0x4001>;
+			opp-microvolt-speed0-pvs0-v0 = <1250000>;
+			opp-microvolt-speed0-pvs0-v1 = <1250000>;
+			opp-microvolt-speed0-pvs1-v0 = <1225000>;
+			opp-microvolt-speed0-pvs1-v1 = <1225000>;
+			opp-microvolt-speed0-pvs3-v0 = <1175000>;
+			opp-microvolt-speed0-pvs3-v1 = <1175000>;
+			opp-microvolt-speed0-pvs4-v0 = <1150000>;
+			opp-microvolt-speed0-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs0-v0 = <1162500>;
+			opp-microvolt-speed14-pvs0-v1 = <1162500>;
+			opp-microvolt-speed14-pvs1-v0 = <1150000>;
+			opp-microvolt-speed14-pvs1-v1 = <1175000>;
+			opp-microvolt-speed14-pvs2-v0 = <1112500>;
+			opp-microvolt-speed14-pvs2-v1 = <1175000>;
+			opp-microvolt-speed14-pvs3-v0 = <1075000>;
+			opp-microvolt-speed14-pvs3-v1 = <1175000>;
+			opp-microvolt-speed14-pvs4-v0 = <1037500>;
+			opp-microvolt-speed14-pvs4-v1 = <1175000>;
+			opp-microvolt-speed14-pvs5-v0 = <1025000>;
+			opp-microvolt-speed14-pvs5-v1 = <1175000>;
+			opp-microvolt-speed14-pvs6-v0 = <1012500>;
+			opp-microvolt-speed14-pvs6-v1 = <1175000>;
+		};
+
+		opp-1566000000 {
+			opp-hz = /bits/ 64 <1566000000>;
+			opp-supported-hw = <0x6>;
+			opp-microvolt-speed1-pvs0-v0 = <1175000>;
+			opp-microvolt-speed1-pvs0-v1 = <1175000>;
+			opp-microvolt-speed1-pvs1-v0 = <1175000>;
+			opp-microvolt-speed1-pvs1-v1 = <1175000>;
+			opp-microvolt-speed1-pvs2-v0 = <1125000>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1087500>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <1062500>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <1037500>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <1025000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1125000>;
+			opp-microvolt-speed2-pvs0-v1 = <1150000>;
+			opp-microvolt-speed2-pvs1-v0 = <1125000>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1100000>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <1075000>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <1062500>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <1037500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <1025000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+		};
+
+		opp-1674000000 {
+			opp-hz = /bits/ 64 <1674000000>;
+			opp-supported-hw = <0x6>;
+			opp-microvolt-speed1-pvs0-v0 = <1225000>;
+			opp-microvolt-speed1-pvs0-v1 = <1225000>;
+			opp-microvolt-speed1-pvs1-v0 = <1212500>;
+			opp-microvolt-speed1-pvs1-v1 = <1212500>;
+			opp-microvolt-speed1-pvs2-v0 = <1162500>;
+			opp-microvolt-speed1-pvs2-v1 = <1175000>;
+			opp-microvolt-speed1-pvs3-v0 = <1125000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <1100000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <1075000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <1050000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+			opp-microvolt-speed2-pvs0-v0 = <1175000>;
+			opp-microvolt-speed2-pvs0-v1 = <1175000>;
+			opp-microvolt-speed2-pvs1-v0 = <1162500>;
+			opp-microvolt-speed2-pvs1-v1 = <1175000>;
+			opp-microvolt-speed2-pvs2-v0 = <1137500>;
+			opp-microvolt-speed2-pvs2-v1 = <1175000>;
+			opp-microvolt-speed2-pvs3-v0 = <1112500>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <1100000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <1075000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <1050000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+		};
+
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			opp-supported-hw = <0x2>;
+			opp-microvolt-speed1-pvs0-v0 = <1250000>;
+			opp-microvolt-speed1-pvs0-v1 = <1250000>;
+			opp-microvolt-speed1-pvs1-v0 = <1225000>;
+			opp-microvolt-speed1-pvs1-v1 = <1225000>;
+			opp-microvolt-speed1-pvs2-v0 = <1187500>;
+			opp-microvolt-speed1-pvs2-v1 = <1187500>;
+			opp-microvolt-speed1-pvs3-v0 = <1150000>;
+			opp-microvolt-speed1-pvs3-v1 = <1175000>;
+			opp-microvolt-speed1-pvs4-v0 = <1125000>;
+			opp-microvolt-speed1-pvs4-v1 = <1175000>;
+			opp-microvolt-speed1-pvs5-v0 = <1100000>;
+			opp-microvolt-speed1-pvs5-v1 = <1175000>;
+			opp-microvolt-speed1-pvs6-v0 = <1075000>;
+			opp-microvolt-speed1-pvs6-v1 = <1175000>;
+		};
+
+		opp-1782000000 {
+			opp-hz = /bits/ 64 <1782000000>;
+			opp-supported-hw = <0x4>;
+			status = "disabled"; /* V500 project frequency ceiling */
+			opp-microvolt-speed2-pvs0-v0 = <1225000>;
+			opp-microvolt-speed2-pvs0-v1 = <1225000>;
+			opp-microvolt-speed2-pvs1-v0 = <1212500>;
+			opp-microvolt-speed2-pvs1-v1 = <1212500>;
+			opp-microvolt-speed2-pvs2-v0 = <1187500>;
+			opp-microvolt-speed2-pvs2-v1 = <1187500>;
+			opp-microvolt-speed2-pvs3-v0 = <1162500>;
+			opp-microvolt-speed2-pvs3-v1 = <1175000>;
+			opp-microvolt-speed2-pvs4-v0 = <1137500>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <1112500>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <1087500>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+		};
+
+		opp-1890000000 {
+			opp-hz = /bits/ 64 <1890000000>;
+			opp-supported-hw = <0x4>;
+			status = "disabled"; /* V500 project frequency ceiling */
+			opp-microvolt-speed2-pvs0-v0 = <1287500>;
+			opp-microvolt-speed2-pvs0-v1 = <1287500>;
+			opp-microvolt-speed2-pvs1-v0 = <1275000>;
+			opp-microvolt-speed2-pvs1-v1 = <1275000>;
+			opp-microvolt-speed2-pvs2-v0 = <1237500>;
+			opp-microvolt-speed2-pvs2-v1 = <1237500>;
+			opp-microvolt-speed2-pvs3-v0 = <1200000>;
+			opp-microvolt-speed2-pvs3-v1 = <1200000>;
+			opp-microvolt-speed2-pvs4-v0 = <1175000>;
+			opp-microvolt-speed2-pvs4-v1 = <1175000>;
+			opp-microvolt-speed2-pvs5-v0 = <1150000>;
+			opp-microvolt-speed2-pvs5-v1 = <1175000>;
+			opp-microvolt-speed2-pvs6-v0 = <1125000>;
+			opp-microvolt-speed2-pvs6-v1 = <1175000>;
+		};
+	};
+};
+
+&CPU0 { #cooling-cells = <2>; };
+&{/thermal-zones/cpu0-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&cpu_alert0>;
+			cooling-device = <&CPU0 0xffffffff 0xffffffff>;
+		};
+	};
+};
+
+&CPU1 { #cooling-cells = <2>; };
+&{/thermal-zones/cpu1-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&cpu_alert1>;
+			cooling-device = <&CPU1 0xffffffff 0xffffffff>;
+		};
+	};
+};
+
+&CPU2 { #cooling-cells = <2>; };
+&{/thermal-zones/cpu2-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&cpu_alert2>;
+			cooling-device = <&CPU2 0xffffffff 0xffffffff>;
+		};
+	};
+};
+
+&CPU3 { #cooling-cells = <2>; };
+&{/thermal-zones/cpu3-thermal} {
+	cooling-maps {
+		map0 {
+			trip = <&cpu_alert3>;
+			cooling-device = <&CPU3 0xffffffff 0xffffffff>;
+		};
+	};
+};
+&pm8921_s1 {
+	qcom,switch-mode-frequency = <3200000>;
+	regulator-min-microvolt = <1225000>;
+	regulator-max-microvolt = <1225000>;
+	regulator-always-on;
+};
+&pm8921_s3 {
+	regulator-max-microvolt = <1150000>;
+};
+&pm8921_l24 {
+	regulator-min-microvolt = <1050000>;
+	regulator-max-microvolt = <1150000>;
+};
+&{/soc/rpm@108000/regulators} {
+	vdd_l24-supply = <&pm8921_s1>;
+	vin_lvs4_5_7-supply = <&pm8921_s4>;
+};
+
+&v500_cpu_opps {
+	compatible = "operating-points-v2-kryo-cpu";
+};
+
+&acc0 {
+	#clock-cells = <0>;
+	clock-output-names = "acpu0_aux";
+	clocks = <&gcc PLL8_VOTE>, <&pxo_board>;
+	clock-names = "pll8_vote", "pxo";
+};
+&CPU0 {
+	clocks = <&v500_krait 0>;
+	operating-points-v2 = <&v500_cpu_opps>;
+};
+
+&acc1 {
+	#clock-cells = <0>;
+	clock-output-names = "acpu1_aux";
+	clocks = <&gcc PLL8_VOTE>, <&pxo_board>;
+	clock-names = "pll8_vote", "pxo";
+};
+&CPU1 {
+	clocks = <&v500_krait 1>;
+	operating-points-v2 = <&v500_cpu_opps>;
+};
+
+&acc2 {
+	#clock-cells = <0>;
+	clock-output-names = "acpu2_aux";
+	clocks = <&gcc PLL8_VOTE>, <&pxo_board>;
+	clock-names = "pll8_vote", "pxo";
+};
+&CPU2 {
+	clocks = <&v500_krait 2>;
+	operating-points-v2 = <&v500_cpu_opps>;
+};
+
+&acc3 {
+	#clock-cells = <0>;
+	clock-output-names = "acpu3_aux";
+	clocks = <&gcc PLL8_VOTE>, <&pxo_board>;
+	clock-names = "pll8_vote", "pxo";
+};
+&CPU3 {
+	clocks = <&v500_krait 3>;
+	operating-points-v2 = <&v500_cpu_opps>;
+};
+
+&l2cc {
+	#clock-cells = <0>;
+	clocks = <&gcc PLL8_VOTE>, <&pxo_board>;
+	clock-names = "pll8_vote", "pxo";
+};
+/ {
+	v500_krait: krait-clock-controller {
+		compatible = "lg,v500-krait-cc", "qcom,krait-cc-v1";
+		nvmem-cells = <&v500_cpu_bin>;
+		nvmem-cell-names = "speedbin";
+		#clock-cells = <1>;
+		mem-supply = <&pm8921_l24>;
+		dig-supply = <&pm8921_s3>;
+		pll-supply = <&pm8921_lvs7>;
+		clocks = <&acc0>, <&acc1>, <&acc2>, <&acc3>, <&l2cc>,
+			 <&gcc PLL9>, <&gcc PLL10>, <&gcc PLL16>, <&gcc PLL17>,
+			 <&gcc PLL12>, <&rpmcc RPM_EBI1_A_CLK>;
+		clock-names = "aux0", "aux1", "aux2", "aux3", "aux-l2",
+			      "pll0", "pll1", "pll2", "pll3", "pll-l2", "ebi";
+	};
+};
+&pmicintc {
+	vibrator@4a {
+		compatible = "qcom,pm8921-vib";
+		reg = <0x4a>;
+		/* AWIFI board limit used by LG's PM8921 vibrator configuration. */
+		qcom,drive-max-microvolt = <2300000>;
+	};
+};

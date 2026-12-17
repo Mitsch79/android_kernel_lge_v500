@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	reserved-memory {
+		v500_dsps_ddr: dsps@8fe00000 {
+			reg = <0x8fe00000 0x100000>;
+			no-map;
+		};
+	};
+
+	soc {
+		remoteproc@12000000 {
+			compatible = "qcom,apq8064-dsps-pil";
+			reg = <0x12000000 0x28000>, <0x12040000 0x4000>,
+			      <0x12800000 0x4000>, <0x00200024 0x4>;
+			reg-names = "tcm-code", "tcm-data", "pipe", "slow-clock";
+			memory-region = <&v500_dsps_ddr>;
+			interrupts = <GIC_SPI 213 IRQ_TYPE_EDGE_RISING>;
+
+			smd-edge {
+				interrupts = <GIC_SPI 138 IRQ_TYPE_EDGE_RISING>;
+				qcom,ipc = <&sps_sic_non_secure 0x4080 0>;
+				qcom,smd-edge = <3>;
+			};
+		};
+	};
+};

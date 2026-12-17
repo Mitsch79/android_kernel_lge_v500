@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,rpmcc.h>
+
+&pm8921_s7 {
+	regulator-min-microvolt = <1300000>;
+	regulator-max-microvolt = <1300000>;
+	qcom,switch-mode-frequency = <3200000>;
+};
+
+&{/soc/rpm@108000/regulators} {
+	vdd_l26-supply = <&pm8921_s7>;
+};
+
+&pm8921_l26 {
+	regulator-min-microvolt = <375000>;
+	regulator-max-microvolt = <1050000>;
+};
+
+/ {
+	reserved-memory {
+		v500_lpass_ddr: lpass@8da00000 {
+			reg = <0x8da00000 0x008c0000>;
+			no-map;
+		};
+	};
+
+	soc {
+		remoteproc@28400000 {
+			compatible = "qcom,apq8064-lpass-pil";
+			reg = <0x28400000 0x20000>;
+			memory-region = <&v500_lpass_ddr>;
+			interrupts = <GIC_SPI 87 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&rpmcc RPM_PXO_A_CLK>;
+			clock-names = "xo";
+			core-supply = <&pm8921_l26>;
+			qcom,rpm = <&{/soc/rpm@108000}>;
+
+			smd-edge {
+				label = "lpass";
+				interrupts = <GIC_SPI 90 IRQ_TYPE_EDGE_RISING>;
+				qcom,ipc = <&l2cc 8 15>;
+				qcom,smd-edge = <1>;
+			};
+		};
+	};
+};
